@@ -556,15 +556,14 @@ static void mvfg_check_reg_format(void)
 
 static void mvfg_poll(void)
 {
-    struct stat st;
-    const bool mask = stat("/data/ps5-fg-nohudmask", &st) != 0;
+    const bool mask = !sw_on("/data/ps5-fg-nohudmask");
     if (mask != g_fg_hud_mask)
     {
         g_fg_hud_mask = mask;
         flog("/data/ps5-worker.txt", "live: mvfg HUD rectangles (minimap, compass) %s\n",
              mask ? "shown from the nearer real frame while up" : "interpolated like the rest");
     }
-    const bool always = stat("/data/ps5-fg-hudalways", &st) == 0;
+    const bool always = sw_on("/data/ps5-fg-hudalways");
     static bool hud_logged = false;
     if (always != g_fg_hud_always || !hud_logged)
     {
@@ -575,7 +574,7 @@ static void mvfg_poll(void)
                     : "only while the minimap / compass is seen on screen (the default)");
     }
     {
-        const bool extra = stat("/data/ps5-fg-nohudextra", &st) != 0;
+        const bool extra = !sw_on("/data/ps5-fg-nohudextra");
         static bool logged = false;
         if (extra != g_fg_hud_extra || !logged)
         {
@@ -603,8 +602,7 @@ static void mvfg_poll(void)
                             : "none recorded: the buffer test decides");
         }
         /* /data/ps5-fg-hdr or ps5-fg-sdr: forced either way, the veto included */
-        struct stat fst;
-        const int forced = stat("/data/ps5-fg-hdr", &fst) == 0 ? 1 : (stat("/data/ps5-fg-sdr", &fst) == 0 ? 0 : -1);
+        const int forced = sw_on("/data/ps5-fg-hdr") ? 1 : (sw_on("/data/ps5-fg-sdr") ? 0 : -1);
         g_fg_fmt_unknown = false;
         if (forced == 1 || forced == 0)
         {
@@ -660,14 +658,14 @@ static void mvfg_poll(void)
         }
     }
     mvfg_check_reg_format();
-    const bool stale_on = stat("/data/ps5-fg-nostale", &st) != 0;
+    const bool stale_on = !sw_on("/data/ps5-fg-nostale");
     if (stale_on != g_fg_stale_on)
     {
         g_fg_stale_on = stale_on;
         flog("/data/ps5-worker.txt", "live: mvfg without new motion (menus) %s\n",
              stale_on ? "shows the nearer real frame" : "warps with the old motion");
     }
-    const bool cut_on = stat("/data/ps5-fg-nocut", &st) != 0;
+    const bool cut_on = !sw_on("/data/ps5-fg-nocut");
     if (cut_on != g_fg_cut_on)
     {
         g_fg_cut_on = cut_on;
@@ -675,7 +673,7 @@ static void mvfg_poll(void)
              cut_on ? "show the nearer real frame" : "are interpolated like the rest");
     }
     {
-        const bool off = stat("/data/ps5-fg-nosnapapply", &st) == 0;
+        const bool off = sw_on("/data/ps5-fg-nosnapapply");
         if (off != g_snap_user_off)
         {
             g_snap_user_off = off;
@@ -683,7 +681,7 @@ static void mvfg_poll(void)
         }
     }
     {
-        const bool tw = stat("/data/ps5-fg-gputime", &st) == 0;
+        const bool tw = sw_on("/data/ps5-fg-gputime");
         if (tw != g_ts_want)
         {
             g_ts_want = tw;
@@ -700,8 +698,8 @@ static void mvfg_poll(void)
     /* the generator: MOTION by default (2026-11-30: testers without the old opt-in flag were all on LSFG in SDR);
      * /data/ps5-fg-lsfg picks LSFG (the menu's Generator row writes it). The old /data/ps5-fg-mvfg flag only ever meant
      * MOTION, which is now the default anyway. */
-    const bool mvfg_flag = stat("/data/ps5-fg-lsfg", &st) != 0;
-    const bool lsfg_hdr = stat("/data/ps5-fg-lsfg-hdr", &st) == 0; /* opt-in */
+    const bool mvfg_flag = !sw_on("/data/ps5-fg-lsfg");
+    const bool lsfg_hdr = sw_on("/data/ps5-fg-lsfg-hdr"); /* opt-in */
     if (lsfg_hdr != g_fg_lsfg_hdr)
     {
         g_fg_lsfg_hdr = lsfg_hdr;
@@ -724,7 +722,7 @@ static void mvfg_poll(void)
      * copies of the real one and passes 1-5 and 7 are skipped, so the game's frame time with and without it is what
      * the generation costs on the GPU */
     {
-        const bool test_copy = stat("/data/ps5-fg-test-copy", &st) == 0;
+        const bool test_copy = sw_on("/data/ps5-fg-test-copy");
         static bool was = false;
         if (test_copy != was)
         {
@@ -734,7 +732,7 @@ static void mvfg_poll(void)
         g_fg_copy = !g_fg_hdr_voted || g_fg_fmt_unknown || test_copy;
         /* diagnostic (build 13): /data/ps5-fg-test-noresolve - everything runs but the two 4K resolves only copy the
          * real frame: against the normal run that is the resolves' GPU cost, against test-copy the other passes' */
-        g_fg_test_noresolve = stat("/data/ps5-fg-test-noresolve", &st) == 0;
+        g_fg_test_noresolve = sw_on("/data/ps5-fg-test-noresolve");
     }
     if (want == g_fg_on)
         return;
