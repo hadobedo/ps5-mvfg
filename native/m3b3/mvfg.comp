@@ -36,7 +36,6 @@ layout(push_constant) uniform PC
     uint rw;     // the live render size (<= SW x SH)
     uint rh;
     float s;     // 4K pixels per render pixel (3840 / rw)
-    uint trans;  // resolve: per mille of sampled pixels visible in neither frame that marks a camera transition (0 = off)
 } pc;
 #define RW pc.rw
 #define RH pc.rh
@@ -50,6 +49,11 @@ uint slot_of(uint frame) { return frame % 3u; }
  * filtered sample of packed bytes is garbage, so in this mode a bilinear sample is four unpacked texels.
  * hud_mask bit 512: the game registered its display buffers as a 10-bit pixel format (mvfg.inc mvfg_registered_hdr). */
 bool hdr() { return (pc.hud_mask & 512u) != 0u; }
+/* hud_mask bit 16384: the FSR 3-style rules (OPT-IN, the menu's Generator MOTION+ = /data/ps5-fg-rules): the colour-key
+ * priority, FSR 3's depth clip and the nearer real frame where neither frame sees a point here; mvfg.inc also sets the
+ * trails, the zero-motion rule and the alpha HUD rule with it. Off = main's rules. */
+const uint RULES = 16384u;
+bool rules() { return (pc.hud_mask & RULES) != 0u; }
 vec4 px(vec4 b)
 {
     if (!hdr())
@@ -97,11 +101,12 @@ void main()
     {
         if ((pc.stale & 4u) == 0u)
             tags.tag[slot] = (pc.seq + 1u) | ((pc.stale & 1u) != 0u ? STALE : ((pc.stale & 2u) != 0u ? CUT : 0u));
-        /* this block's transition counters (tag[8 + parity] bad samples, tag[10 + parity] samples) */
+        /* this block's counters, for the log only (tag[8/10 + parity]: sampled pixels visible in neither frame / all
+         * sampled; tag[16/18 + parity]: invalid motion samples / all sampled) */
         tags.tag[8u + (pc.seq & 1u)] = 0u;
         tags.tag[10u + (pc.seq & 1u)] = 0u;
-        tags.tag[16u + (pc.seq & 1u)] = 0u; /* invalid motion samples (NaN / absurd) of THIS block's snapshot,*/
-        tags.tag[18u + (pc.seq & 1u)] = 0u; /* ... out of this many samples (counted by pass 1) */
+        tags.tag[16u + (pc.seq & 1u)] = 0u;
+        tags.tag[18u + (pc.seq & 1u)] = 0u;
     }
 }
 #elif PASS == 8 // ---------------- snap at the upscaler: inserted into the game's DCB right after its apply ----------------
@@ -149,8 +154,7 @@ void main()
         return;
     }
     const uint base = slot_of(pc.seq) * SN;
-    /* this block's own snapshot, checked BEFORE anything uses it (pass 6 falls back on this same block) */
-    if ((o.x & 7) == 4 && (o.y & 7) == 4)
+    if ((o.x & 7) == 4 && (o.y & 7) == 4) /* the log's invalid-vector share (NaN / inf / absurd), every 8th texel */
     {
         atomicAdd(tags.tag[18u + (pc.seq & 1u)], 1u);
         if (mv_bad(unpackHalf2x16(snap.px[base + uint(o.y) * SW + uint(o.x)].x)))
@@ -210,14 +214,10 @@ uint colour_key(const ivec2 o, const vec2 mv, const float d, const uint db)
 }
 void splat(uint which, vec2 pos, uint key, vec4 v)
 {
-    /* 2x2 around the exact target; at 2x scale (res_pct 50) 3x3 around it, which closes the 2-texel cracks a
-     * stretching field leaves */
-    const bool wide = S > 1.6 && (pc.hud_mask & 64u) == 0u; /* /data/ps5-fg-nowide turns it off */
-    const ivec2 f = wide ? ivec2(floor(pos + 0.5)) - ivec2(1) : ivec2(floor(pos));
-    const int n = wide ? 9 : 4;
-    for (int j = 0; j < n; ++j)
+    const ivec2 f = ivec2(floor(pos));
+    for (int j = 0; j < 4; ++j)
     {
-        const ivec2 q = f + (wide ? ivec2(j % 3, j / 3) : ivec2(j & 1, j >> 1));
+        const ivec2 q = f + ivec2(j & 1, j >> 1);
         if (q.x < 0 || q.y < 0 || q.x >= int(RW) || q.y >= int(RH))
             continue;
         const uint i = which * SN + uint(q.y) * SW + uint(q.x);
@@ -272,7 +272,8 @@ void main()
         return;
     const vec4 v = imageLoad(dil, o);
     const uint db = min(floatBitsToUint(max(v.z, 0.0)), 0x3f800000u); // reversed-Z: larger = nearer
-    const uint key = colour_key(o, v.xy, v.z, db); // primary: FSR 3's depth + colour-consistency priority
+    // primary: FSR 3's depth + colour-consistency priority; without the rules main's (+1 so the sky (0) still counts)
+    const uint key = rules() ? colour_key(o, v.xy, v.z, db) : floatBitsToUint(max(v.z, 0.0)) + 1u;
     const uint key2 = ((0x3f800000u - db) >> 1) + 1u;                  // secondary: the farthest wins
     const vec4 w = vec4(v.xy, v.z, 1.0);
     /* trails only at a motion edge (a neighbour 2 texels along the motion moves > 2 px differently): that is where a
@@ -512,46 +513,8 @@ void main()
     }
     const vec2 fsz = vec2(textureSize(frameA, 0));
     const ivec2 r = clamp(ivec2(vec2(p) / S), ivec2(0), ivec2(RW - 1u, RH - 1u));
-    vec4 v = imageLoad(lvl0, r);
-    const bool hole0 = keys.k[pc.half_ * SN + uint(r.y) * SW + uint(r.x)] == 0u;
-    bool crack = false;
-    /* the screen edge. A hole whose B source would be off screen is the road scrolling out (bottom strip):
-     * by time t it has left B, so no B texel landed and the pyramid gave it a far neighbour's (too small, or the car's)
-     * motion. B's own motion at that texel is the surface's, and A shows it there. */
-    if (hole0)
-    {
-        const vec4 own = imageLoad(dil, r);
-        const vec2 src = vec2(r) + 0.5 - (1.0 - pc.t) * own.xy;
-        if (src.x < 0.0 || src.y < 0.0 || src.x >= float(RW) || src.y >= float(RH))
-            v = vec4(own.xyz, 1.0);
-        else if ((pc.hud_mask & 32u) == 0u) /* /data/ps5-fg-nocrack turns it off */
-        {
-            /* a crack, not an uncovered area. A stretching motion field (the camera orbiting, e.g. getting
-             * into a vehicle) leaves thin gaps between B's splats; at 2x scale (res_pct 50) each is 2x2 screen pixels
-             * and the pyramid gives it a coarse vector -> noise. With 2+ of its 4 neighbours covered it takes the
-             * nearest of them and counts as covered. */
-            int got = 0;
-            vec4 best = vec4(0.0);
-            for (int j = 0; j < 4; ++j)
-            {
-                const ivec2 q = clamp(r + ivec2(j == 0 ? -1 : (j == 1 ? 1 : 0), j == 2 ? -1 : (j == 3 ? 1 : 0)), ivec2(0),
-                                      ivec2(RW - 1u, RH - 1u));
-                if (keys.k[pc.half_ * SN + uint(q.y) * SW + uint(q.x)] != 0u)
-                {
-                    const vec4 nv = imageLoad(lvl0, q);
-                    if (got == 0 || nv.z > best.z)
-                        best = nv;
-                    got++;
-                }
-            }
-            if (got >= 2)
-            {
-                v = best;
-                crack = true;
-            }
-        }
-    }
-    const bool hole = hole0 && !crack;
+    const vec4 v = imageLoad(lvl0, r);
+    const bool hole = keys.k[pc.half_ * SN + uint(r.y) * SW + uint(r.x)] == 0u;
     const vec2 m = v.xy * S;
     const vec2 c = vec2(p) + 0.5;
     const vec2 qA = c + pc.t * m;
@@ -566,49 +529,34 @@ void main()
     if (visA && (tags.tag[slot_of(prev)] & ~CUT) == prev)
     {
         /* is the point hidden in A by something nearer? (frame j-1's depth, snapshotted two blocks ago) */
-        visA = depth_visible(slot_of(prev), qA, metres(v.z));
+        if (rules())
+            visA = depth_visible(slot_of(prev), qA, metres(v.z));
+        else
+        {
+            /* main's test: one texel of A's depth, tight and two-sided (polish round 1, HANDOFF item 52) */
+            const ivec2 ra = clamp(ivec2(qA / S), ivec2(0), ivec2(RW - 1u, RH - 1u));
+            const float zA = metres(uintBitsToFloat(snap.px[slot_of(prev) * SN + uint(ra.y) * SW + uint(ra.x)].y));
+            const float zP = metres(v.z);
+            visA = zA > zP * 0.97 - 0.05 && zA < zP * 1.3 + 1.0;
+        }
     }
     bool visB = !hole && inB;
     /* a trail (secondary) texel: its vector is a neighbour's, so B must show that surface at qB too */
     const uint kr = keys.k[pc.half_ * SN + uint(r.y) * SW + uint(r.x)];
-    if (visB && !crack && kr != 0u && (kr & 0x80000000u) == 0u && (tags.tag[slot_of(pc.seq)] & ~CUT) == pc.seq)
+    /* (only with the rules: main's depth keys have no primary bit, so every texel would look like a trail) */
+    if (rules() && visB && kr != 0u && (kr & 0x80000000u) == 0u && (tags.tag[slot_of(pc.seq)] & ~CUT) == pc.seq)
     {
         visB = depth_visible(slot_of(pc.seq), qB, metres(v.z));
     }
-    /* camera transitions the game does not flag as a cut (getting into a vehicle: the camera swings round
-     * smoothly, so the game keeps its upscaler history). Every 16th pixel each way counts whether it is visible in
-     * neither real frame; when the previous block's share was over pc.trans per mille, show the nearer real frame. */
-    if ((p.x & 15) == 8 && (p.y & 15) == 8)
+    /* (PR #27) the world next to the minimap: a warped sample that lands on the panel carries the panel's colours, so
+     * it gets no weight even when the other sample is a hole or hidden; when both land there, the nearer real frame
+     * below. Two pixels grown for the bilinear footprint. */
+    if ((p.x & 15) == 8 && (p.y & 15) == 8) /* the log's visible-in-neither share, every 16th pixel each way */
     {
         atomicAdd(tags.tag[10u + (pc.seq & 1u)], 1u);
         if (!visA && !visB)
             atomicAdd(tags.tag[8u + (pc.seq & 1u)], 1u);
     }
-    {
-        /* more than 1 % of THIS block's motion samples invalid (pass 1 counted them): real frames, not noise */
-        const uint ib = tags.tag[16u + (pc.seq & 1u)], inn = tags.tag[18u + (pc.seq & 1u)];
-        if (inn != 0u && inn != 0xffffffffu && ib != 0xffffffffu && ib * 100u > inn)
-        {
-            const vec4 near1 = pc.t < 0.5 ? fetch(frameA, p) : fetch(frameB, p);
-            imageStore(outImg, p, bytes(near1.rgb, fetch(frameB, p).a));
-            return;
-        }
-    }
-    if (pc.trans != 0u)
-    {
-        const uint pb = tags.tag[8u + ((pc.seq - 1u) & 1u)], pn = tags.tag[10u + ((pc.seq - 1u) & 1u)];
-        if (pn != 0u && pn != 0xffffffffu && pb * 1000u > pn * pc.trans)
-        {
-            const vec4 near0 = pc.t < 0.5 ? fetch(frameA, p) : fetch(frameB, p);
-            imageStore(outImg, p, bytes(near0.rgb, fetch(frameB, p).a));
-            return;
-        }
-    }
-    /* visible in neither: the nearer real frame (a 50/50 blend of two different pictures is the ghost behind
-     * cars); hud_mask bit 1 (/data/ps5-fg-blendfallback) = the old blend */
-    /* (PR #27) the world next to the minimap: a warped sample that lands on the panel carries the panel's colours, so
-     * it gets no weight even when the other sample is a hole or hidden; when both land there, the nearer real frame
-     * below. Two pixels grown for the bilinear footprint. */
     bool panelA = false, panelB = false;
     if (map_up && (on_minimap(qA, 2.0) || on_minimap(qB, 2.0)))
     {
@@ -617,7 +565,10 @@ void main()
         visA = visA && !panelA;
         visB = visB && !panelB;
     }
-    const float wNone = (pc.hud_mask & 2u) != 0u ? 1.0 - pc.t : (pc.t < 0.5 ? 1.0 : 0.0);
+    /* visible in neither: MOTION+ takes the nearer real frame (FSR 3 never blends two unreliable samples there: it fills
+     * them from around; with its stricter depth clip a 50/50 blend of two wrong samples showed as speckle on a base PS5
+     * at 2x scale), MOTION main's blend */
+    const float wNone = rules() ? (pc.t < 0.5 ? 1.0 : 0.0) : 1.0 - pc.t;
     float wA = (visA && visB) ? 1.0 - pc.t : (visA ? 1.0 : (visB ? 0.0 : wNone));
     if (panelA != panelB)
         wA = panelA ? 0.0 : 1.0;
@@ -715,7 +666,7 @@ void main()
     }
     /* /data/ps5-fg-debugview (hud_mask bit 4): a colour per branch, the picture's luma underneath. Grey = both
      * frames, red = A only, green = B only, dark blue = neither; on top: cyan static rule, magenta zero-motion
-     * fallback, white HUD; a yellow tint = a trail (secondary) vector, a blue tint = a hole, a green tint = a crack;
+     * fallback, white HUD; a yellow tint = a trail (secondary) vector, a blue tint = a hole;
      * NaN/huge vector = solid orange. */
     if ((pc.hud_mask & 16u) != 0u)
     {
@@ -724,9 +675,8 @@ void main()
         if (dbg == 1) c = vec3(0.0, lum, lum);
         if (dbg == 2) c = vec3(lum, 0.0, lum);
         if (dbg == 3) c = vec3(1.0);
-        if (kr != 0u && (kr & 0x80000000u) == 0u) c = mix(c, vec3(1.0, 1.0, 0.0), 0.5);
-        if (hole0 && !crack) c = mix(c, vec3(0.0, 0.0, 1.0), 0.5);
-        if (crack) c = mix(c, vec3(0.0, 1.0, 0.0), 0.5);
+        if (rules() && kr != 0u && (kr & 0x80000000u) == 0u) c = mix(c, vec3(1.0, 1.0, 0.0), 0.5);
+        if (hole) c = mix(c, vec3(0.0, 0.0, 1.0), 0.5);
         if (any(isnan(m)) || dot(m, m) > 4.0e6) c = vec3(1.0, 0.5, 0.0);
         o = vec4(c, 1.0);
     }

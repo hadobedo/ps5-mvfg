@@ -28,7 +28,7 @@ FACES = [
     ('MF_STAT', BOLD, 26, CAPS + '-./°%'),
     ('MF_ROW', REG, 42, ASCII + '’'),
     ('MF_ROWB', BOLD, 42, ASCII + '’'),
-    ('MF_PILL', BOLD, 30, CAPS + '%×-.°'),
+    ('MF_PILL', BOLD, 30, CAPS + '%×-.°+'),
     ('MF_ICON', REG, 46, ICONS),
     ('MF_CHEV', BOLD, 56, '›'),
     ('MF_SPARK', REG, 92, '✦'),

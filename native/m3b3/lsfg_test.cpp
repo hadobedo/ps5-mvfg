@@ -1673,6 +1673,9 @@ extern "C" __attribute__((visibility("default"))) int module_start(long argc, co
     VkPhysicalDevice pd = VK_NULL_HANDLE;
     if (count == 0 || vkEnumeratePhysicalDevices(instance, &count, &pd) != VK_SUCCESS)
         return 4;
+#if G6_MVFG
+    g_fg_phys = pd; /* mvfg.inc's GPU timings: the timestamp period */
+#endif
     uint32_t qcount = 0;
     vkGetPhysicalDeviceQueueFamilyProperties(pd, &qcount, nullptr);
     VkQueueFamilyProperties qfprops[8];

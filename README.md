@@ -93,6 +93,14 @@ starting the game. It stays running and patches every launch, like the VI-Patch 
 generation interpolates, so edges around the player and cars come out cleaner. The sites are leomars32012-cyber's,
 as applied by LPZ Framegen.
 
+**Motion-vector rules** (120 build): the menu's **Generator** item has **MOTION** (main's rules, the default) and
+**MOTION+** (opt-in, `/data/ps5-fg-rules`, live): the same generator with FSR 3 frame interpolation's rules - its depth
++ colour priority for the scatter, its depth clip, its secondary (trail) vectors behind moving silhouettes, and a
+zero-motion rule after its optical-flow fallback (shadows and spray that stay in place) - with the nearer real frame
+where neither frame sees a point, and, in SDR, the HUD from the frame's alpha. About 0.5 ms more GPU per real frame (base PS5, HDR). **GPU timings** (opt-in,
+`/data/ps5-fg-gputime`, live): GPU timestamps between the pass groups, averaged per block into `ps5-lsfg-run.txt`
+(`mvfg gpu ...`), plus the snapshot block at the game's upscaler.
+
 **In-game menu** (120 build): hold **L1 + R1 and click the touchpad**. Up / Down select, Left / Right / Cross change,
 Circle closes; the game gets no input while it is open. Every item is one of the `/data/ps5-fg-*` switches, written
 at once and kept for the next launch (the LSFG flow scale applies at the next launch). Text: DejaVu Sans

@@ -98,8 +98,8 @@ static const md_item MD_PITEMS[PI_COUNT] = {
 static const md_item MD_ITEMS[MI_COUNT] = {
     {"⚡", "Frame generation", 3, {"AUTO", "1×", "OFF"},
      "AUTO matches the screen: 2 generated frames per real one\nat 120 Hz, 1 at 60 Hz. OFF shows real frames only."},
-    {"✦", "Generator", 2, {"MOTION", "LSFG"},
-     "MOTION uses the game’s own motion vectors: sharper.\nLSFG: Lossless Scaling’s frame generation."},
+    {"✦", "Generator", 3, {"MOTION", "MOTION+", "LSFG"},
+     "MOTION: the game’s motion vectors. MOTION+: with FSR 3\nframe generation’s rules (a little more GPU). LSFG: Lossless."},
     {"▣", "HUD boxes", 3, {"AUTO", "ALWAYS", "DETECT"},
      "AUTO: DETECT on a base PS5, ALWAYS on a Pro. ALWAYS keeps\nthe minimap boxes from the real frame, DETECT while seen."},
     {"☰", "Menus & pauses", 2, {"REAL", "BLEND"},

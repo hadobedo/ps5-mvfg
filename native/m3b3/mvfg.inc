@@ -31,10 +31,7 @@ struct fg_push
     uint32_t half_, hud_mask, stale; /* stale: bit 0 = no new motion (a menu), bit 1 = this frame starts a camera cut */
     uint32_t rw, rh; /* the live render size, from the motion texture's descriptor */
     float s;         /* FG_OW / rw */
-    uint32_t trans;  /* per mille visible in neither frame that marks a camera transition (0 = off) */
 };
-/* transition detection - /data/ps5-fg-transition holds the per mille (0 = off), default 350 */
-static volatile uint32_t g_fg_trans = 120;
 static volatile uint32_t *g_fg_tags_cpu = nullptr;
 /* the snapshot at the game's upscaler (PASS 8; 7 is the HUD check of PR #27). The worker builds one inline block per ring slot for the
  * current descriptors (double-buffered: rebuilt into the set not in use when the descriptors change); the apply hook
@@ -57,10 +54,6 @@ extern "C" uint32_t ps5vk_ps5_build_inline(VkCommandBuffer cmd, uint32_t *dst, u
                                             uint32_t marker_value);
 static void fg_dispatch(VkCommandBuffer cmd, int pass, VkDescriptorSet set, const struct fg_push &pc, uint32_t w, uint32_t h);
 static void mvfg_snap_rebuild(const uint32_t words[3][8], uint32_t rw, uint32_t rh, float s);
-static uint64_t g_fg_trans_hist[8] = {}, g_fg_trans_blocks = 0;
-static uint32_t g_fg_trans_max = 0;
-static uint64_t g_fg_invalid_blocks = 0, g_fg_invalid_checked = 0;
-static uint32_t g_fg_invalid_max = 0; /* per mille */
 static uint32_t g_fg_rw = 0, g_fg_rh = 0;
 static uint64_t g_fg_res_changes = 0, g_fg_res_bad = 0;
 /* the fixed HUD rectangles (minimap, compass) shown from the nearer real frame; /data/ps5-fg-nohudmask turns it off */
@@ -71,20 +64,8 @@ static bool fg_flag(const char *path)
     struct stat st;
     return stat(path, &st) == 0;
 }
-/* a number switch (/data/ps5-fg-transition): its number, or def */
-static int fg_flag_int(const char *path, int def)
-{
-    int v = def;
-    FILE *f = fopen(path, "r");
-    if (!f)
-        return def;
-    if (fscanf(f, "%d", &v) != 1)
-        v = def;
-    fclose(f);
-    return v;
-}
 static volatile bool g_fg_hud_rects = true; /* the fixed minimap / compass rectangles too (with the menu's HUD edges) */
-static volatile bool g_fg_hdr_packed = true; /* HDR out: packed 2:10:10:10 (base PS5) or 8-bit (PS5 Pro) - mvfg.comp bytes() */
+static volatile bool g_fg_hdr_packed = true; /* HDR out: packed 2:10:10:10 on every console; /data/ps5-fg-hdr8bit = 8-bit, for diagnosis - mvfg.comp bytes() */
 /* HDR output (after Swordpdf/ps5-mvfg PR #8): the game's display buffers are 2:10:10:10 words instead of four bytes,
  * and the shaders unpack them (mvfg.comp px()). Found from the game's own buffer (mvfg_detect_hdr), with the pixel
  * format the game registered as a veto (mvfg_registered_fmt): 8-bit registered means never unpack. Config hdr = on /
@@ -173,10 +154,17 @@ static int mvfg_detect_hdr(void)
         return 0;
     return -1;
 }
-/* a point visible in neither real frame takes the frame nearer in time (no 50/50 ghost); /data/ps5-fg-blendfallback = the old blend */
-static volatile bool g_fg_blend_fallback = false;
+/* MOTION+ (OPT-IN: the menu's Generator MOTION+ = /data/ps5-fg-rules, live): FSR 3 frame interpolation's rules - its
+ * depth + colour priority for the scatter, its depth clip, its secondary (trail) vectors, the zero-motion rule after its
+ * optical-flow fallback - the nearer real frame where neither frame sees a point, and the HUD from the frame's alpha
+ * (SDR). Off = main's rules: the depth key, main's depth test, no trails, the 50/50 blend where neither frame sees a
+ * point, the strict zero-motion rule, the HUD boxes only. */
+static volatile bool g_fg_rules = false;
+/* the per-pass GPU timings (OPT-IN: /data/ps5-fg-gputime, live; below fg_dispatch) */
+static volatile bool g_ts_want = false;
+static bool g_ts_dead = false, g_ts_in_block = false, g_ts_snap_has[2] = {};
 /* /data/ps5-fg-nozerofb = no zero-motion fallback (the strict rule), /data/ps5-fg-notrail = no trail vectors */
-static volatile bool g_fg_nozero = false, g_fg_notrail = false, g_fg_debugview = false, g_fg_nocrack = false, g_fg_nowide = false;
+static volatile bool g_fg_nozero = false, g_fg_notrail = false, g_fg_debugview = false;
 /* menus (HANDOFF item 53): the game does not call its upscaler there, so the motion stays the last world frame's.
  * FG_STALE_RUN blocks in a row without a new apply call -> the snapshot is tagged STALE and the generated frames are the
  * nearer real frame. Two, not one: a single block without a call may be timing (the call landing a block late).
@@ -599,14 +587,6 @@ static void mvfg_poll(void)
     }
     {
         const bool dv = fg_flag("/data/ps5-fg-debugview");
-        const bool nc = fg_flag("/data/ps5-fg-nocrack"), nw = fg_flag("/data/ps5-fg-nowide");
-        if (nc != g_fg_nocrack || nw != g_fg_nowide)
-        {
-            g_fg_nocrack = nc;
-            g_fg_nowide = nw;
-            flog("/data/ps5-worker.txt", "live: mvfg crack closing %s, wide splat at 2x %s\n",
-                 nc ? "OFF" : "on", nw ? "OFF" : "on");
-        }
         if (dv != g_fg_debugview)
         {
             g_fg_debugview = dv;
@@ -628,20 +608,26 @@ static void mvfg_poll(void)
             flog("/data/ps5-worker.txt", "live: mvfg snapshot %s\n", off ? "at the flip (old)" : "at the game's upscaler");
         }
     }
-    const bool blendfb = fg_flag("/data/ps5-fg-blendfallback");
-    if (blendfb != g_fg_blend_fallback)
     {
-        g_fg_blend_fallback = blendfb;
-        flog("/data/ps5-worker.txt", "live: mvfg points visible in neither frame -> %s\n",
-             blendfb ? "a 50/50 blend (old)" : "the nearer real frame");
+        const bool t = fg_flag("/data/ps5-fg-gputime");
+        if (t != g_ts_want)
+        {
+            g_ts_want = t;
+            g_snap_key[0] ^= 1u; /* the snapshot blocks are rebuilt with / without their timestamps */
+            flog("/data/ps5-worker.txt", "live: mvfg GPU timings %s\n",
+                 t ? (g_ts_dead ? "wanted, but the driver refused them earlier" : "on (in ps5-lsfg-run.txt)") : "off");
+        }
     }
     {
-        int tri = fg_flag_int("/data/ps5-fg-transition", 120);
-        const uint32_t tr = tri < 0 ? 0u : (tri > 1000 ? 1000u : (uint32_t)tri);
-        if (tr != g_fg_trans)
+        const bool r = fg_flag("/data/ps5-fg-rules");
+        static bool rules_logged = false;
+        if (r != g_fg_rules || !rules_logged)
         {
-            g_fg_trans = tr;
-            flog("/data/ps5-worker.txt", "live: mvfg transition threshold %u per mille%s\n", tr, tr ? "" : " (off)");
+            rules_logged = true;
+            g_fg_rules = r;
+            flog("/data/ps5-worker.txt", "live: mvfg rules %s\n",
+                 r ? "MOTION+: FSR 3 frame interpolation's rules (menu Generator MOTION+)"
+                   : "main's (menu Generator MOTION; MOTION+ adds FSR 3 frame interpolation's rules)");
         }
     }
     const bool stale_on = !fg_flag("/data/ps5-fg-nostale"); /* the menu's "Menus & pauses" */
@@ -775,6 +761,210 @@ static void mvfg_poll(void)
          want ? "MOTION-VECTOR frame generation (mvfg)" : "LSFG frame generation (mvfg off; LSFG restarts its history)");
 }
 
+
+/* ---- per-pass GPU timings (OPT-IN: /data/ps5-fg-gputime, live) ----
+ * GPU timestamps (vkCmdWriteTimestamp, bottom of pipe) between the pass groups of each block, in a query pool with one
+ * range per block of a ring of FG_TS_SETS: a block's range is read (no wait) and reset when the ring comes back to it,
+ * long after the GPU ran it. The snapshot-at-upscaler blocks (in the game's own command buffer) carry a pair each. The
+ * averages go to ps5-lsfg-run.txt with the other counters. If the driver refuses a block with timestamps in it, the
+ * timings switch off for the session (one block is lost).
+ * ps5vk (133r57b) emits the timestamp as a plain RELEASE_MEM into the stream, but also adds an entry to the command
+ * buffer's memory-reference list (+0x18d8, bytes), which it uses to mark the query available after a submission -
+ * and build_inline refuses any buffer with such entries. These buffers are never submitted (their words are copied),
+ * so the entry is dropped again and the values are read from the pool's memory directly (pool +0x58: 16 bytes a
+ * query, the 64-bit GPU clock first; +0x40 type 2, +0x44 count - checked before use). */
+#define FG_TS_SETS 4u
+#define FG_TS_N 16u
+#define FG_TS_SNAP0 (FG_TS_SETS * FG_TS_N) /* + snap set * 6 + slot * 2: the snapshot blocks' pairs */
+#define FG_TS_TOTAL (FG_TS_SNAP0 + 12u)
+enum
+{
+    TS_SNAP,
+    TS_PREP,
+    TS_SCATTER,
+    TS_PYRAMID,
+    TS_HUD,
+    TS_RESOLVE,
+    TS_CATS
+};
+extern "C" void ps5vk_ResetQueryPool(VkDevice device, VkQueryPool pool, uint32_t first, uint32_t count);
+extern "C" void ps5vk_flush_cpu_cache(const void *address, size_t bytes);
+#define PS5VK_CMD_REFS 0x18d8u /* the command buffer's memory-reference list length, bytes (ps5vk 133r57b) */
+static volatile uint64_t *g_ts_mem = nullptr; /* the pool's memory: query q's clock at [q * 2] */
+static VkPhysicalDevice g_fg_phys = VK_NULL_HANDLE; /* lsfg_test.cpp: for the timestamp period */
+static VkQueryPool g_ts_pool = VK_NULL_HANDLE;
+static double g_ts_ns_per_tick = 0.0;
+static uint64_t g_ts_seq[FG_TS_SETS] = {};
+static uint32_t g_ts_n[FG_TS_SETS] = {};
+static uint8_t g_ts_cat[FG_TS_SETS][FG_TS_N] = {};
+static uint32_t g_ts_set = 0;
+/* sums since launch per mode (0 MOTION, 1 MOTION+), only blocks that generated frames from new motion (no menu /
+ * pause / cut block: those skip most of the work and would pull the average down) */
+static uint64_t g_ts_sum[2][TS_CATS] = {}, g_ts_total[2] = {}, g_ts_blocks[2] = {}, g_ts_notready = 0, g_ts_skipped = 0;
+static uint8_t g_ts_mode[FG_TS_SETS] = {};
+/* per mode (0 MOTION, 1 MOTION+), from the blocks' own counters (log only): per mille of sampled pixels visible in
+ * neither real frame, and of motion samples that are invalid - histogram <10, 10-50, 50-100, 100-200, >=200 */
+static uint64_t g_fg_nei_hist[2][5] = {}, g_fg_bad_hist[2][5] = {};
+static uint32_t g_fg_nei_max[2] = {}, g_fg_bad_max[2] = {};
+static int g_fg_prev_mode = -1;
+static int pm_bucket(uint32_t pm) { return pm < 10 ? 0 : pm < 50 ? 1 : pm < 100 ? 2 : pm < 200 ? 3 : 4; }
+static bool g_ts_clean[FG_TS_SETS] = {};
+
+static bool ts_pool(void)
+{
+    if (g_ts_pool)
+        return true;
+    if (g_ts_dead || !g_vkdevice)
+        return false;
+    VkQueryPoolCreateInfo qi = {VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
+    qi.queryType = VK_QUERY_TYPE_TIMESTAMP;
+    qi.queryCount = FG_TS_TOTAL;
+    if (vkCreateQueryPool(g_vkdevice, &qi, nullptr, &g_ts_pool) != VK_SUCCESS)
+    {
+        g_ts_pool = VK_NULL_HANDLE;
+        g_ts_dead = true;
+        flog("/data/ps5-worker.txt", "mvfg gpu timings: no timestamp query pool - timings off\n");
+        return false;
+    }
+    const uint8_t *pp8 = (const uint8_t *)(uintptr_t)g_ts_pool;
+    if (*(const uint32_t *)(pp8 + 0x40) != (uint32_t)VK_QUERY_TYPE_TIMESTAMP || *(const uint32_t *)(pp8 + 0x44) != FG_TS_TOTAL ||
+        !*(const uint64_t *)(pp8 + 0x58))
+    {
+        g_ts_dead = true;
+        flog("/data/ps5-worker.txt", "mvfg gpu timings: the query pool is not laid out as this driver build's - timings off\n");
+        return false;
+    }
+    g_ts_mem = (volatile uint64_t *)(uintptr_t)*(const uint64_t *)(pp8 + 0x58);
+    ps5vk_ResetQueryPool(g_vkdevice, g_ts_pool, 0, FG_TS_TOTAL);
+    if (g_fg_phys)
+    {
+        VkPhysicalDeviceProperties pp;
+        vkGetPhysicalDeviceProperties(g_fg_phys, &pp);
+        g_ts_ns_per_tick = (double)pp.limits.timestampPeriod;
+    }
+    flog("/data/ps5-worker.txt", "mvfg gpu timings: query pool of %u, %.3f ns per tick\n", (unsigned)FG_TS_TOTAL,
+         g_ts_ns_per_tick);
+    return true;
+}
+/* one timestamp into cmd, without the memory-reference entry build_inline would refuse */
+static void ts_write(VkCommandBuffer cmd, uint32_t q)
+{
+    volatile uint32_t *refs = (volatile uint32_t *)((uint8_t *)(uintptr_t)cmd + PS5VK_CMD_REFS);
+    const uint32_t before = *refs;
+    vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, g_ts_pool, q);
+    if (*refs == before + 0x20u)
+        *refs = before;
+}
+/* query q's clock (0 = not written yet) */
+static uint64_t ts_read(uint32_t q)
+{
+    ps5vk_flush_cpu_cache((const void *)(g_ts_mem + q * 2u), 8);
+    return g_ts_mem[q * 2u];
+}
+/* the ring's range `set`, from the block that used it FG_TS_SETS blocks ago: into the sums, then reset */
+static void ts_harvest(uint32_t set)
+{
+    const uint32_t n = g_ts_n[set];
+    if (g_ts_seq[set] != 0 && n >= 2)
+    {
+        uint64_t v[FG_TS_N];
+        bool all = true;
+        for (uint32_t i = 0; i < n; i++)
+            all = all && (v[i] = ts_read(set * FG_TS_N + i)) != 0;
+        if (all)
+        {
+            bool sane = v[n - 1] > v[0] && v[n - 1] - v[0] < 1000000000ull;
+            for (uint32_t i = 1; i < n && sane; i++)
+                sane = v[i] >= v[i - 1];
+            if (sane && g_ts_clean[set])
+            {
+                const int md = g_ts_mode[set];
+                for (uint32_t i = 1; i < n; i++)
+                    g_ts_sum[md][g_ts_cat[set][i]] += v[i] - v[i - 1];
+                g_ts_total[md] += v[n - 1] - v[0];
+                g_ts_blocks[md]++;
+            }
+            else if (sane)
+                g_ts_skipped++;
+            else
+                g_ts_notready++;
+        }
+        else
+            g_ts_notready++;
+    }
+    ps5vk_ResetQueryPool(g_vkdevice, g_ts_pool, set * FG_TS_N, FG_TS_N);
+    g_ts_seq[set] = 0;
+    g_ts_n[set] = 0;
+}
+static void ts_begin(VkCommandBuffer cmd, uint64_t seq)
+{
+    g_ts_in_block = false;
+    if (!g_ts_want || g_ts_dead || !ts_pool())
+        return;
+    const uint32_t set = (uint32_t)(seq % FG_TS_SETS);
+    ts_harvest(set);
+    g_ts_set = set;
+    g_ts_seq[set] = seq;
+    g_ts_mode[set] = g_fg_rules ? 1 : 0;
+    g_ts_clean[set] = false; /* set at the end when the block generated from new motion */
+    g_ts_in_block = true;
+    ts_write(cmd, set * FG_TS_N);
+    g_ts_n[set] = 1;
+}
+/* the end of a pass group: the interval since the last mark is `cat`'s */
+static void ts_mark(VkCommandBuffer cmd, int cat)
+{
+    const uint32_t set = g_ts_set, n = g_ts_n[set];
+    if (!g_ts_in_block || n >= FG_TS_N)
+        return;
+    ts_write(cmd, set * FG_TS_N + n);
+    g_ts_cat[set][n] = (uint8_t)cat;
+    g_ts_n[set] = n + 1;
+}
+/* the averages since launch, per mode (inline_counters_append) */
+static void mvfg_ts_log(void)
+{
+    if (!g_ts_want && g_ts_blocks[0] + g_ts_blocks[1] == 0 && g_fg_prev_mode < 0)
+        return;
+    /* the snapshot blocks: the latest run of each slot (their pairs are rewritten every frame, never reset) */
+    uint64_t snap_sum = 0, snap_n = 0;
+    const int ss = g_snap_set;
+    if (g_ts_pool && ss >= 0 && g_ts_snap_has[ss])
+        for (uint32_t slot = 0; slot < 3; slot++)
+        {
+            const uint32_t q = FG_TS_SNAP0 + (uint32_t)ss * 6u + slot * 2u;
+            const uint64_t v[2] = {ts_read(q), ts_read(q + 1u)};
+            if (v[0] != 0 && v[1] > v[0] && v[1] - v[0] < 100000000ull)
+                snap_sum += v[1] - v[0], snap_n++;
+        }
+    const double k = g_ts_ns_per_tick > 0.0 ? g_ts_ns_per_tick / 1000.0 : 1.0; /* -> us (or ticks if unknown) */
+    flog("/data/ps5-lsfg-run.txt", "mvfg gpu timings %s, per real frame in %s, since launch (generating blocks only; %llu menu / "
+         "pause / cut blocks and %llu unread left out) | the snapshot at the game's upscaler %.0f (latest)\n",
+         g_ts_dead ? "OFF (refused)" : (g_ts_want ? "on" : "off"), g_ts_ns_per_tick > 0.0 ? "us" : "ticks",
+         (unsigned long long)g_ts_skipped, (unsigned long long)g_ts_notready, snap_n ? snap_sum * k / (double)snap_n : 0.0);
+    for (int md = 0; md < 2; md++)
+    {
+        const uint64_t *nh = g_fg_nei_hist[md], *bh = g_fg_bad_hist[md];
+        if (nh[0] + nh[1] + nh[2] + nh[3] + nh[4] != 0)
+            flog("/data/ps5-lsfg-run.txt",
+                 "mvfg %s blocks by per mille <10 / 10-50 / 50-100 / 100-200 / 200+: visible in neither frame %llu %llu %llu "
+                 "%llu %llu (max %u) | invalid vectors %llu %llu %llu %llu %llu (max %u)\n",
+                 md ? "MOTION+" : "MOTION", (unsigned long long)nh[0], (unsigned long long)nh[1], (unsigned long long)nh[2],
+                 (unsigned long long)nh[3], (unsigned long long)nh[4], (unsigned)g_fg_nei_max[md], (unsigned long long)bh[0],
+                 (unsigned long long)bh[1], (unsigned long long)bh[2], (unsigned long long)bh[3], (unsigned long long)bh[4],
+                 (unsigned)g_fg_bad_max[md]);
+        if (!g_ts_blocks[md])
+            continue;
+        const double b = (double)g_ts_blocks[md];
+        flog("/data/ps5-lsfg-run.txt",
+             "mvfg gpu %s: %llu blocks | snapshot %.0f prep %.0f scatter %.0f pyramid %.0f hud check %.0f resolve %.0f | "
+             "total %.0f\n",
+             md ? "MOTION+" : "MOTION", (unsigned long long)g_ts_blocks[md], g_ts_sum[md][TS_SNAP] * k / b,
+             g_ts_sum[md][TS_PREP] * k / b, g_ts_sum[md][TS_SCATTER] * k / b, g_ts_sum[md][TS_PYRAMID] * k / b,
+             g_ts_sum[md][TS_HUD] * k / b, g_ts_sum[md][TS_RESOLVE] * k / b, g_ts_total[md] * k / b);
+    }
+}
+
 static void fg_dispatch(VkCommandBuffer cmd, int pass, VkDescriptorSet set, const fg_push &pc, uint32_t w, uint32_t h)
 {
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_fg_pipe[pass]);
@@ -813,7 +1003,13 @@ static void mvfg_snap_rebuild(const uint32_t words[3][8], uint32_t rw, uint32_t 
         pc.rw = rw;
         pc.rh = rh;
         pc.s = s;
+        const bool ts = g_ts_want && !g_ts_dead && ts_pool();
+        if (ts)
+            ts_write(c, FG_TS_SNAP0 + (uint32_t)set * 6u + slot * 2u);
         fg_dispatch(c, 8, g_fg_set_snap, pc, FG_RW, FG_RH);
+        if (ts)
+            ts_write(c, FG_TS_SNAP0 + (uint32_t)set * 6u + slot * 2u + 1u);
+        g_ts_snap_has[set] = ts;
         if (vkEndCommandBuffer(c) != VK_SUCCESS)
         {
             g_snap_build_fails++;
@@ -821,6 +1017,15 @@ static void mvfg_snap_rebuild(const uint32_t words[3][8], uint32_t rw, uint32_t 
         }
         const uint32_t n = ps5vk_ps5_build_inline(c, g_snapblk[set][slot].buf, SNAP_MAX_WORDS, nullptr, 0,
                                                    (uint32_t *)(g_fg_tags_cpu + 15), 1u);
+        if (n == 0 && g_ts_snap_has[set])
+        {
+            /* the driver will not take timestamps in an inline block: timings off, rebuilt without them next block */
+            g_snap_build_fails++;
+            g_ts_dead = true;
+            g_ts_snap_has[set] = false;
+            flog("/data/ps5-worker.txt", "mvfg gpu timings: the driver refused a snapshot block with timestamps - timings off\n");
+            return;
+        }
         if (n == 0)
         {
             g_snap_build_fails++;
@@ -858,8 +1063,10 @@ static bool mvfg_record(VkCommandBuffer cmd, uint64_t seq, uint32_t gens, uint32
     pc.ntimes = gens;
     pc.t0 = gens == 2 ? 1.0f / 3.0f : 0.5f;
     pc.t1 = 2.0f / 3.0f;
-    pc.hud_mask = (g_fg_hud_mask ? 1u : 0u) | (g_fg_blend_fallback ? 2u : 0u) | (g_fg_nozero ? 4u : 0u) | (g_fg_notrail ? 8u : 0u) | (g_fg_debugview ? 16u : 0u) | (g_fg_nocrack ? 32u : 0u) | (g_fg_nowide ? 64u : 0u) | (g_fg_hdr ? 512u : 0u) |
-                  (g_fg_hud_rects ? 1024u : 0u) | (g_fg_hdr_packed ? 4096u : 0u) | (g_fg_hud_always ? 8192u : 0u);
+    const bool R = g_fg_rules;
+    pc.hud_mask = (g_fg_hud_mask && R ? 1u : 0u) | (g_fg_nozero || !R ? 4u : 0u) | (g_fg_notrail || !R ? 8u : 0u) |
+                  (g_fg_debugview ? 16u : 0u) | (g_fg_hdr ? 512u : 0u) | (g_fg_hud_rects ? 1024u : 0u) |
+                  (g_fg_hdr_packed ? 4096u : 0u) | (g_fg_hud_always ? 8192u : 0u) | (R ? 16384u : 0u);
     /* did the game run its upscaler (new motion) since the last block? */
     const uint64_t calls = g_mv_calls;
     const uint64_t new_calls = calls - g_fg_calls_seen;
@@ -903,8 +1110,7 @@ static bool mvfg_record(VkCommandBuffer cmd, uint64_t seq, uint32_t gens, uint32
         pc.rh = g_fg_rh;
         pc.s = (float)FG_OW / (float)g_fg_rw;
     }
-    pc.trans = g_fg_trans;
-    /* the snapshot at the upscaler: (re)build its blocks when the descriptors change, and leave pass 0 the counters */
+    /* the snapshot at the upscaler: (re)build its blocks when the descriptors change */
     if (g_snap_on && !g_snap_user_off && g_fg_tags_cpu)
     {
         if (g_snap_set < 0 || memcmp(g_snap_key, words[0], 32) != 0 || memcmp(g_snap_key + 8, words[1], 32) != 0)
@@ -912,36 +1118,34 @@ static bool mvfg_record(VkCommandBuffer cmd, uint64_t seq, uint32_t gens, uint32
         if (g_snap_set >= 0 && g_snap_inserted > 0 && seq - g_snap_last_seq < 8)
             pc.stale |= 4u;
     }
-    /* the counters of an earlier block (the GPU runs blocks later, inline): their per mille, for the log */
-    if (g_fg_tags_cpu)
+    /* the previous block's counters (it ran on the GPU by now, inline before this one is built): into its mode's histograms */
+    if (g_fg_tags_cpu && g_fg_prev_mode >= 0)
     {
-        ps5vk_flush_cpu_cache((const void *)(g_fg_tags_cpu + 8), 16);
         const uint32_t par = (uint32_t)((seq - 1) & 1u);
+        ps5vk_flush_cpu_cache((const void *)(g_fg_tags_cpu + 8), 16);
         ps5vk_flush_cpu_cache((const void *)(g_fg_tags_cpu + 16), 16);
+        const uint32_t nb = g_fg_tags_cpu[8 + par], nn = g_fg_tags_cpu[10 + par];
         const uint32_t ib = g_fg_tags_cpu[16 + par], in_ = g_fg_tags_cpu[18 + par];
+        const int md = g_fg_prev_mode;
+        if (nn != 0 && nn != 0xffffffffu && nb <= nn)
+        {
+            const uint32_t pm = (uint32_t)((uint64_t)nb * 1000u / nn);
+            g_fg_nei_hist[md][pm_bucket(pm)]++;
+            if (pm > g_fg_nei_max[md])
+                g_fg_nei_max[md] = pm;
+        }
         if (in_ != 0 && in_ != 0xffffffffu && ib <= in_)
         {
-            const uint32_t pmi = (uint32_t)((uint64_t)ib * 1000u / in_);
-            g_fg_invalid_checked++;
-            g_fg_invalid_blocks += pmi > 10;
-            if (pmi > g_fg_invalid_max)
-                g_fg_invalid_max = pmi;
-        }
-        const uint32_t b = g_fg_tags_cpu[8 + par], n = g_fg_tags_cpu[10 + par];
-        if (n != 0 && n != 0xffffffffu && b <= n)
-        {
-            const uint32_t pm = (uint32_t)((uint64_t)b * 1000u / n);
-            static const uint32_t edges[7] = {10, 20, 50, 100, 200, 350, 500};
-            int k = 0;
-            while (k < 7 && pm >= edges[k])
-                k++;
-            g_fg_trans_hist[k]++;
-            g_fg_trans_blocks += (g_fg_trans != 0 && pm > g_fg_trans);
-            if (pm > g_fg_trans_max)
-                g_fg_trans_max = pm;
+            const uint32_t pm = (uint32_t)((uint64_t)ib * 1000u / in_);
+            g_fg_bad_hist[md][pm_bucket(pm)]++;
+            if (pm > g_fg_bad_max[md])
+                g_fg_bad_max[md] = pm;
         }
     }
+    g_fg_prev_mode = g_fg_rules ? 1 : 0;
+    ts_begin(cmd, seq);
     fg_dispatch(cmd, 0, g_fg_set_snap, pc, FG_RW, FG_RH); /* frame seq+1's motion + depth into its slot */
+    ts_mark(cmd, TS_SNAP);
     /* no readable registered format: the real frames only (generated ones would be read with the wrong pixel layout) */
     const bool can = g_fg_last_seq == seq - 1 && count >= 1 && g_fg_hdr_known;
     g_fg_last_seq = seq;
@@ -949,8 +1153,10 @@ static bool mvfg_record(VkCommandBuffer cmd, uint64_t seq, uint32_t gens, uint32
     if (!can)
         return false;
     fg_dispatch(cmd, 1, g_fg_set_prep, pc, FG_RW, FG_RH);
+    ts_mark(cmd, TS_PREP);
     fg_dispatch(cmd, 2, g_fg_set_scatter[count % 3], pc, FG_RW, FG_RH);
     fg_dispatch(cmd, 3, g_fg_set_scatter2[count % 3], pc, FG_RW, FG_RH);
+    ts_mark(cmd, TS_SCATTER);
     for (uint32_t h = 0; h < gens; h++)
     {
         for (int l = 0; l < FG_LEVELS; l++)
@@ -958,16 +1164,23 @@ static bool mvfg_record(VkCommandBuffer cmd, uint64_t seq, uint32_t gens, uint32
         for (int l = FG_LEVELS - 1; l >= 0; l--)
             fg_dispatch(cmd, 5, g_fg_set_up[h][l], pc, g_fg_lvl_w[l], g_fg_lvl_h[l]);
     }
+    ts_mark(cmd, TS_PYRAMID);
     /* pass 7 (HUD boxes on, not always on): one invocation on the first resolve's set (its frames A and B) ->
      * tags.tag[3] for both resolves */
     if ((pc.hud_mask & (1024u | 8192u)) == 1024u)
+    {
         fg_dispatch(cmd, 7, g_fg_set_resolve[count % 3][0][target & 1], pc, 1, 1);
+        ts_mark(cmd, TS_HUD);
+    }
     for (uint32_t g = 0; g < gens; g++)
     {
         pc.t = g == 0 ? pc.t0 : pc.t1;
         pc.half_ = g;
         fg_dispatch(cmd, 6, g_fg_set_resolve[count % 3][g][target & 1], pc, FG_OW, FG_OH);
     }
+    ts_mark(cmd, TS_RESOLVE);
+    if (g_ts_in_block)
+        g_ts_clean[g_ts_set] = g_fg_zero_run == 0 && (pc.stale & 2u) == 0u; /* new motion this block, not a cut */
     g_fg_gen_blocks++;
     return true;
 }

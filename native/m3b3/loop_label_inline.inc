@@ -672,15 +672,8 @@ static void inline_counters_append(void)
          (unsigned long long)g_snap_ahead, (unsigned long long)g_snap_resyncs,
          (unsigned long long)g_snap_samecb, (unsigned long long)g_snap_bad, (unsigned long long)g_snap_rebuilds,
          (unsigned long long)g_snap_build_fails, (int)g_snap_set);
-    flog("/data/ps5-lsfg-run.txt", "mvfg vector check: blocks checked %llu, invalid (>1%% NaN/absurd -> real frames) %llu, worst %u per mille\n",
-         (unsigned long long)g_fg_invalid_checked, (unsigned long long)g_fg_invalid_blocks, (unsigned)g_fg_invalid_max);
-    flog("/data/ps5-lsfg-run.txt",
-         "mvfg transitions: threshold %u per mille, blocks over it %llu, max %u | visible-in-neither per mille "
-         "<10:%llu 10-20:%llu 20-50:%llu 50-100:%llu 100-200:%llu 200-350:%llu 350-500:%llu >500:%llu | render %ux%u\n",
-         (unsigned)g_fg_trans, (unsigned long long)g_fg_trans_blocks, (unsigned)g_fg_trans_max,
-         (unsigned long long)g_fg_trans_hist[0], (unsigned long long)g_fg_trans_hist[1], (unsigned long long)g_fg_trans_hist[2],
-         (unsigned long long)g_fg_trans_hist[3], (unsigned long long)g_fg_trans_hist[4], (unsigned long long)g_fg_trans_hist[5],
-         (unsigned long long)g_fg_trans_hist[6], (unsigned long long)g_fg_trans_hist[7], (unsigned)g_fg_rw, (unsigned)g_fg_rh);
+    mvfg_ts_log();
+    flog("/data/ps5-lsfg-run.txt", "mvfg render %ux%u\n", (unsigned)g_fg_rw, (unsigned)g_fg_rh);
 #endif
 }
 
@@ -1020,7 +1013,16 @@ static void worker_frame(const label_slot &f, uint64_t seq, bool first)
                          (unsigned long long)seq, n, s.gens);
             }
             else
+            {
                 g_build_fails++;
+#if G6_MVFG
+                if (g_fg_on && g_ts_in_block && !g_ts_dead)
+                {
+                    g_ts_dead = true; /* the driver will not take timestamps in an inline block: timings off */
+                    flog("/data/ps5-worker.txt", "mvfg gpu timings: the driver refused a block with timestamps - timings off\n");
+                }
+#endif
+            }
         }
     }
 
