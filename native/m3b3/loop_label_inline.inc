@@ -617,6 +617,15 @@ static void mv_apply_snap_insert(bool cut)
     }
     else
         g_snap_ahead_run = 0;
+    /* the descriptors this call just read (mv_apply_hook) must still be the ones the set was built for: a moved
+     * target would be copied from its old address until the worker rebuilds - skip (this frame has no snapshot then,
+     * and the resolve shows the real frame for it) */
+    if (memcmp((const void *)g_mv_words[0], g_snap_setkey[set], 32) != 0 ||
+        memcmp((const void *)g_mv_words[1], g_snap_setkey[set] + 8, 32) != 0)
+    {
+        g_snap_keymiss++;
+        return;
+    }
     const uint32_t slot = (uint32_t)(frame % 3u);
     fg_snap_blk &blk = g_snapblk[set][slot];
     /* CUT only while the menu's "Camera cuts" is REAL (/data/ps5-fg-nocut off): BLEND interpolates across cuts */
@@ -634,6 +643,7 @@ static void mv_apply_snap_insert(bool cut)
     if (delta == (int64_t)blk.n + 1)
         p[blk.n] = 0xffff1000u;
     g_snap_last_seq = frame;
+    g_snap_set_frame[set] = frame;
     g_snap_inserted++;
 #else
     (void)cut;
@@ -667,11 +677,12 @@ static void inline_counters_append(void)
          g_fg_fmt_block ? " (PAUSED now)" : "");
     lsfg_hdr_counters_append();
     flog("/data/ps5-lsfg-run.txt",
-         "mvfg snapshot: %s | at upscaler inserted %llu (ahead of the flip %llu, resyncs %llu, same cb as the flip %llu) bad %llu rebuilds %llu build_fails %llu set %d\n",
+         "mvfg snapshot: %s | at upscaler inserted %llu (ahead of the flip %llu, resyncs %llu, same cb as the flip %llu) bad %llu rebuilds %llu build_fails %llu set %d | skipped for moved targets %llu, rebuilds waited %llu | render size changes %llu, out of range %llu\n",
          g_snap_on && !g_snap_user_off ? "at the game's upscaler" : "at the flip", (unsigned long long)g_snap_inserted,
          (unsigned long long)g_snap_ahead, (unsigned long long)g_snap_resyncs,
          (unsigned long long)g_snap_samecb, (unsigned long long)g_snap_bad, (unsigned long long)g_snap_rebuilds,
-         (unsigned long long)g_snap_build_fails, (int)g_snap_set);
+         (unsigned long long)g_snap_build_fails, (int)g_snap_set, (unsigned long long)g_snap_keymiss,
+         (unsigned long long)g_snap_rebuild_waits, (unsigned long long)g_fg_res_changes, (unsigned long long)g_fg_res_bad);
     mvfg_ts_log();
     flog("/data/ps5-lsfg-run.txt", "mvfg render %ux%u\n", (unsigned)g_fg_rw, (unsigned)g_fg_rh);
 #endif

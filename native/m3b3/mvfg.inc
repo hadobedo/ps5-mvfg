@@ -46,6 +46,13 @@ static fg_snap_blk g_snapblk[2][3];
 static VkCommandBuffer g_snapcmd[2][3] = {};
 static volatile int g_snap_set = -1;
 static uint32_t g_snap_key[16] = {};
+/* each set's own descriptors (motion, depth: 8 words each), written before the set is published: the apply hook
+ * inserts a set's block only while the game's descriptors still match them (a moved target would be copied from the
+ * old address until the worker rebuilds) */
+static uint32_t g_snap_setkey[2][16] = {};
+/* the frame each set was last inserted for: a set is rebuilt only once its last copy has long run on the GPU */
+static volatile uint64_t g_snap_set_frame[2] = {};
+static volatile uint64_t g_snap_keymiss = 0, g_snap_rebuild_waits = 0;
 static volatile bool g_snap_on = true, g_snap_user_off = false;
 static volatile uint64_t g_snap_inserted = 0, g_snap_bad = 0, g_snap_rebuilds = 0, g_snap_build_fails = 0, g_snap_samecb = 0;
 static volatile uint64_t g_snap_last_seq = 0;
@@ -53,9 +60,13 @@ extern "C" uint32_t ps5vk_ps5_build_inline(VkCommandBuffer cmd, uint32_t *dst, u
                                             const void *wait_address, uint32_t wait_value, uint32_t *marker,
                                             uint32_t marker_value);
 static void fg_dispatch(VkCommandBuffer cmd, int pass, VkDescriptorSet set, const struct fg_push &pc, uint32_t w, uint32_t h);
-static void mvfg_snap_rebuild(const uint32_t words[3][8], uint32_t rw, uint32_t rh, float s);
+static void mvfg_snap_rebuild(const uint32_t words[3][8], uint32_t rw, uint32_t rh, float s, uint64_t seq);
 static uint32_t g_fg_rw = 0, g_fg_rh = 0;
 static uint64_t g_fg_res_changes = 0, g_fg_res_bad = 0;
+/* real frames until the ring holds only snapshots at the current render size (one size a block, not a slot: after a
+ * change the older slots were written at the old size), and while the size is out of what the buffers hold */
+static uint64_t g_fg_res_settle = 0;
+static bool g_fg_res_out = false;
 /* the fixed HUD rectangles (minimap, compass) shown from the nearer real frame; /data/ps5-fg-nohudmask turns it off */
 static volatile bool g_fg_hud_mask = true;
 /* a /data/ps5-fg-* switch (a file or folder) */
@@ -973,9 +984,16 @@ static void fg_dispatch(VkCommandBuffer cmd, int pass, VkDescriptorSet set, cons
     vkCmdDispatch(cmd, (w + 7u) / 8u, (h + 7u) / 8u, 1);
 }
 
-static void mvfg_snap_rebuild(const uint32_t words[3][8], uint32_t rw, uint32_t rh, float s)
+static void mvfg_snap_rebuild(const uint32_t words[3][8], uint32_t rw, uint32_t rh, float s, uint64_t seq)
 {
     const int set = g_snap_set < 0 ? 0 : 1 - g_snap_set;
+    /* its tables may still be in use by a copy inserted a frame or two ago (a second change right after the first):
+     * wait until its last insert is 3 frames old - the hook skips the published set meanwhile, as its key differs */
+    if (g_snap_set >= 0 && g_snap_set_frame[set] + 3u > seq)
+    {
+        g_snap_rebuild_waits++;
+        return;
+    }
     if (!g_snapcmd[set][0])
     {
         VkCommandBufferAllocateInfo ai = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
@@ -1037,6 +1055,8 @@ static void mvfg_snap_rebuild(const uint32_t words[3][8], uint32_t rw, uint32_t 
     }
     memcpy(g_snap_key, words[0], 32);
     memcpy(g_snap_key + 8, words[1], 32);
+    memcpy(g_snap_setkey[set], words[0], 32);
+    memcpy(g_snap_setkey[set] + 8, words[1], 32);
     __atomic_store_n(&g_snap_set, set, __ATOMIC_RELEASE);
     g_snap_rebuilds++;
     flog("/data/ps5-worker.txt", "mvfg: snapshot-at-upscaler blocks %s (set %d, %u words, render %ux%u)\n",
@@ -1087,8 +1107,13 @@ static bool mvfg_record(VkCommandBuffer cmd, uint64_t seq, uint32_t gens, uint32
         const uint32_t h = ((words[0][2] >> 14) & 0x3fffu) + 1u;
         if (w >= 640u && w <= FG_RW && h >= 360u && h <= FG_RH)
         {
+            if (g_fg_res_out)
+                flog("/data/ps5-worker.txt", "mvfg: render size %ux%u is back in range - generating again\n", w, h);
+            g_fg_res_out = false;
             if (w != g_fg_rw || h != g_fg_rh)
             {
+                if (g_fg_rw)
+                    g_fg_res_settle = seq + 3; /* the two older slots were snapshotted at the old size */
                 g_fg_res_changes++;
                 flog("/data/ps5-worker.txt", "mvfg: render size %ux%u (scale %.3f to 4K)\n", w, h, (double)FG_OW / (double)w);
             }
@@ -1097,9 +1122,12 @@ static bool mvfg_record(VkCommandBuffer cmd, uint64_t seq, uint32_t gens, uint32
         }
         else
         {
-            if (g_fg_res_bad++ == 0)
-                flog("/data/ps5-worker.txt", "mvfg: render size from the descriptor %ux%u out of range - keeping %ux%u\n", w, h,
-                     g_fg_rw ? g_fg_rw : FG_RW, g_fg_rh ? g_fg_rh : FG_RH);
+            g_fg_res_bad++;
+            if (!g_fg_res_out)
+                flog("/data/ps5-worker.txt",
+                     "mvfg: render size %ux%u is outside what the frame generation's buffers hold (640x360 .. %ux%u): "
+                     "the real frames until it is back in range\n", w, h, (unsigned)FG_RW, (unsigned)FG_RH);
+            g_fg_res_out = true;
             if (!g_fg_rw)
             {
                 g_fg_rw = FG_RW;
@@ -1111,11 +1139,14 @@ static bool mvfg_record(VkCommandBuffer cmd, uint64_t seq, uint32_t gens, uint32
         pc.s = (float)FG_OW / (float)g_fg_rw;
     }
     /* the snapshot at the upscaler: (re)build its blocks when the descriptors change */
-    if (g_snap_on && !g_snap_user_off && g_fg_tags_cpu)
+    if (g_snap_on && !g_snap_user_off && g_fg_tags_cpu && !g_fg_res_out)
     {
         if (g_snap_set < 0 || memcmp(g_snap_key, words[0], 32) != 0 || memcmp(g_snap_key + 8, words[1], 32) != 0)
-            mvfg_snap_rebuild(words, pc.rw, pc.rh, pc.s);
-        if (g_snap_set >= 0 && g_snap_inserted > 0 && seq - g_snap_last_seq < 8)
+            mvfg_snap_rebuild(words, pc.rw, pc.rh, pc.s, seq);
+        /* pass 0 leaves the snapshot to the hook - except with Menus & pauses BLEND in a block without new motion (a
+         * menu: the upscaler does not run, the hook inserts nothing), where it snapshots at the flip as before, so the
+         * menu is generated with the last motion instead of showing the real frame */
+        if (g_snap_set >= 0 && g_snap_inserted > 0 && seq - g_snap_last_seq < 8 && (g_fg_stale_on || new_calls != 0))
             pc.stale |= 4u;
     }
     /* the previous block's counters (it ran on the GPU by now, inline before this one is built): into its mode's histograms */
@@ -1147,7 +1178,7 @@ static bool mvfg_record(VkCommandBuffer cmd, uint64_t seq, uint32_t gens, uint32
     fg_dispatch(cmd, 0, g_fg_set_snap, pc, FG_RW, FG_RH); /* frame seq+1's motion + depth into its slot */
     ts_mark(cmd, TS_SNAP);
     /* no readable registered format: the real frames only (generated ones would be read with the wrong pixel layout) */
-    const bool can = g_fg_last_seq == seq - 1 && count >= 1 && g_fg_hdr_known;
+    const bool can = g_fg_last_seq == seq - 1 && count >= 1 && g_fg_hdr_known && !g_fg_res_out && seq >= g_fg_res_settle;
     g_fg_last_seq = seq;
     g_fg_blocks++;
     if (!can)
