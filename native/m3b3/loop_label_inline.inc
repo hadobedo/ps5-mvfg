@@ -367,6 +367,7 @@ extern "C" uint32_t ps5vk_debug_compute_barrier(VkDevice device);
 /* the pipeline's counters (the pipeline itself is further down) */
 static uint64_t g_present_last_ns = 0, g_present_jobs = 0, g_torn_skips = 0;
 static uint64_t g_ring_waits = 0, g_ring_wait_ns = 0, g_queue_max = 0, g_direct_frames = 0;
+static uint64_t g_late_blocks = 0; /* blocks built after their hook had passed (missed at once, the real frame shown) */
 static bool g_present_thread_ok = false;
 static void inline_counters_append(void); /* the inline pipeline's line (defined below) */
 static void label_counters_append(void)
@@ -374,12 +375,13 @@ static void label_counters_append(void)
     inline_counters_append();
     flog("/data/ps5-lsfg-run.txt",
          "pipeline: present thread %s jobs %llu torn_skips %llu ring_waits %llu (%llu ms) queue_max %llu direct %llu "
-         "last_present_us %llu | copies %llu flush_ms %llu stream_ms %llu\n",
+         "last_present_us %llu | copies %llu flush_ms %llu stream_ms %llu | late blocks %llu\n",
          g_present_thread_ok ? "on" : "OFF", (unsigned long long)g_present_jobs, (unsigned long long)g_torn_skips,
          (unsigned long long)g_ring_waits, (unsigned long long)(g_ring_wait_ns / 1000000ull),
          (unsigned long long)g_queue_max, (unsigned long long)g_direct_frames,
          (unsigned long long)(g_present_last_ns / 1000), (unsigned long long)g_copies,
-         (unsigned long long)(g_flush_ns / 1000000ull), (unsigned long long)(g_ntcopy_ns / 1000000ull));
+         (unsigned long long)(g_flush_ns / 1000000ull), (unsigned long long)(g_ntcopy_ns / 1000000ull),
+         (unsigned long long)g_late_blocks);
     flog("/data/ps5-lsfg-run.txt",
          "multi: gens %u vblank_us %llu period_ticks %llu refresh_rc 0x%08x restore_rate %d | made by gens: 0:%llu 1:%llu "
          "2:%llu | gate %s waits %llu wait_ms %llu timeouts %llu rearms %llu | gens changes %llu\n"
@@ -821,8 +823,16 @@ static void present_frame_job(const frame_job &j)
             const int st = __atomic_load_n(&s.state, __ATOMIC_ACQUIRE);
             if (st != SLOT_READY || s.seq != j.seq)
                 break;
-            if (TSC_NS(w0, tsc()) > TSC_NS(0, g_period_ticks + g_period_ticks / 2))
+            /* the hook of seq+1 has already run (it publishes g_flip_seq after its attempt) and did not take the block:
+             * it was built too late (the worker behind). Missed now - waiting out 1.5 periods for a hook that has passed
+             * made every late frame cost ~38 ms here, slower than the game, so one slow frame (a fast camera spin) grew
+             * into a backlog until "worker too far behind" paused frame generation (base PS5 4.51, 2026-11-30: pauses
+             * 100-300 frames apart while spinning; none with this) */
+            const bool passed = (int64_t)(__atomic_load_n(&g_flip_seq, __ATOMIC_ACQUIRE) - (j.seq + 1)) >= 0;
+            if (passed || TSC_NS(w0, tsc()) > TSC_NS(0, g_period_ticks + g_period_ticks / 2))
             {
+                if (passed)
+                    g_late_blocks++;
                 int ready = SLOT_READY;
                 if (__atomic_compare_exchange_n(&s.state, &ready, SLOT_MISSED, false, __ATOMIC_ACQ_REL,
                                                 __ATOMIC_ACQUIRE))
