@@ -210,6 +210,10 @@ static uintptr_t lib_sym(pid_t pid, const char *const *libs, int nlibs, const ch
     return 0;
 }
 
+/* base PS5 / Slim: the game takes its whole direct-memory range - startup heaps, a burst of 64 KiB chunks,
+ * then one contiguous tile heap - so the frame generation's memory has to come out of the tile heap (tile_shrink below).
+ * A PS5 Pro has room to spare. /data/ps5-mvfg/config.ini: tile_reserve_mb = N (MiB, 0 = off). Unset: 0 on a Pro, else
+ * 1280 for the motion-vector build (its ring, snapshots and LSFG fallback) or 640 for the Lossless Scaling build. */
 /* Fails closed: when the console cannot be identified it counts as a PS5 Pro (no tile-heap cut, the PSSR-live copy
  * refused), never as a base PS5. A Pro cannot run firmware below 10.00 (it shipped with 10.xx), so there a missing
  * sceKernelHasTrinityMode means a base console. config.ini console_pro = on / off overrides all of it. */
@@ -240,6 +244,87 @@ static int console_is_pro(void) {
     }
     return cached;
 }
+static uint64_t reserve_mib(void) {
+    int def = console_is_pro() ? 0 : (ONE_60 ? 640 : 1280);
+    def = fgcfg_legacy_int("/data/ps5-fg-reserve-mb.txt", def);
+    const int v = fgcfg_int("tile_reserve_mb", def);
+    return v < 0 ? 0u : (uint64_t)v;
+}
+
+/* base PS5 (2026-11-29): the game fills its whole direct range; the one adjustable piece is the tile heap, whose size
+ * sits at these 10 eboot sites (the same table the FPS unlocker patches for base_highres). After unlockfps has run,
+ * all 10 are set to (their common value - reserve), leaving that much free at the top for our buffers + module + pool. */
+static const uint32_t TILE_SITES[10] = {0xc7a3e1u, 0xc7a627u, 0x148f3b7u, 0x64a230eu, 0x67a2cf2u,
+                                        0x8480de4u, 0x84811d7u, 0x85443a4u, 0x8b032ecu, 0x8b03968u};
+/* 1 = the game may already have sized its tile heap from these sites, so they must not change any more: it has
+ * registered and hook2 has seen its big (>= 4 GiB) block, or it has registered and hook2 is not there to tell. */
+static int tile_block_sized(pid_t pid, uintptr_t base) {
+    static struct reg_shared s;
+    if (rd(pid, base + VA_DATA, &s, sizeof(s)) != 0 || s.magic != REG_MAGIC)
+        return 1;
+    if (s.seen_calls == 0)
+        return 0; /* the block follows the startup registration */
+    if (!s.h2_installed)
+        return 1;
+    const uint64_t n = s.h2_n < 64 ? s.h2_n : 64;
+    for (uint64_t i = 0; i < n; i++)
+        if (s.h2[i].size >= UINT64_C(0x100000000))
+            return 1;
+    return 0;
+}
+static int tile_shrink_stopped(pid_t pid, uintptr_t base, int late);
+/* late = the second pass (after the FPS unlocker's own write): skipped once the game has sized its block. The game is
+ * stopped for the whole check + write, so it cannot size the block in between. */
+static int tile_shrink(pid_t pid, uintptr_t base, int late) {
+    const int stopped = game_stop(pid);
+    const int r = tile_shrink_stopped(pid, base, late);
+    game_cont(pid, stopped);
+    return r;
+}
+static int tile_shrink_stopped(pid_t pid, uintptr_t base, int late) {
+    const uint64_t mib = reserve_mib();
+    if (mib == 0) {
+        out("tile heap: unchanged (reserve 0: %s)\n", console_is_pro() ? "a PS5 Pro has room" : "tile_reserve_mb = 0");
+        return 1;
+    }
+    if (late && tile_block_sized(pid, base)) {
+        out("tile heap: second pass skipped (the game has already sized its block, or that cannot be told)\n");
+        return 1;
+    }
+    uint64_t v[10];
+    for (int i = 0; i < 10; i++)
+        if (rd(pid, base + TILE_SITES[i], &v[i], 8) != 0) {
+            out("tile heap: could not read site %#x\n", TILE_SITES[i]);
+            return 0;
+        }
+    for (int i = 1; i < 10; i++)
+        if (v[i] != v[0]) {
+            out("tile heap: sites disagree (%#llx at %#x vs %#llx): not touching them\n", (unsigned long long)v[i],
+                TILE_SITES[i], (unsigned long long)v[0]);
+            return 0;
+        }
+    /* already lowered by a game patch (patches/PPSA38500.xml "GPU memory -1 GiB": 6236 -> 5212 MiB): the room is there,
+     * shrinking again would only take streaming memory from the game. Stock is 6236 MiB, 5812 with a higher base
+     * resolution; anything under 5300 MiB has been changed by something else. */
+    if (v[0] < UINT64_C(0x14b400000)) {
+        out("tile heap: already %llu MiB (lowered earlier, by this payload or a game patch): not touching it\n", (unsigned long long)(v[0] >> 20));
+        return 1;
+    }
+    const uint64_t r = mib << 20;
+    if (v[0] < UINT64_C(0x100000000) || v[0] > UINT64_C(0x200000000) || v[0] - r < UINT64_C(0xc0000000)) {
+        out("tile heap: unexpected size %#llx: not touching it\n", (unsigned long long)v[0]);
+        return 0;
+    }
+    const uint64_t nv = (v[0] - r) & ~UINT64_C(0x1fffff);
+    int ok = 1;
+    for (int i = 0; i < 10 && ok; i++)
+        ok = wr_code(pid, base + TILE_SITES[i], &nv, 8) == 0; /* immediates in the game's code */
+    out("tile heap: %llu -> %llu MiB at all 10 sites (%s); %llu MiB left free for frame generation\n",
+        (unsigned long long)(v[0] >> 20), (unsigned long long)(nv >> 20), ok ? "ok" : "WRITE FAILED",
+        (unsigned long long)mib);
+    return ok;
+}
+
 #ifdef M2INJ_VERIFY
 /* the one payload (native/one) defines this: 1 = the game's code is the build these addresses are for */
 int M2INJ_VERIFY(int pid, uintptr_t base);
@@ -353,6 +438,7 @@ static int try_install(pid_t pid, uintptr_t *data_out) {
 #ifdef NO_LATE_ALLOC
     s.late_done = 1; /* control build: hook2 only logs the game's requests, it allocates nothing of ours */
 #endif
+    s.buf_reserve = reserve_mib() << 20;
     s.console_pro = (uint64_t)console_is_pro();
     if (wr(pid, data, &s, sizeof(s)) != 0 || wr_code(pid, cave, blob, reghook_blob_len) != 0)
         return 0;
@@ -404,17 +490,32 @@ int main(void) {
     out("waiting for the game's startup registration (up to %d s)...\n", WAIT_REG_S);
     struct reg_shared s;
     const int riters = WAIT_REG_S * 1000 / POLL_MS;
+    /* the tile heap: right away (some consoles register within a second of launch, and the game's big block follows),
+     * and again 3 s in, after the FPS unlocker's own write to the same places (it patches within ~0.2 s of launch). A
+     * second pass on an already lowered heap changes nothing (tile_shrink's "already lowered" guard), and none is made
+     * once the game has sized its block (tile_block_sized). */
+    (void)tile_shrink(hooked, data - VA_DATA, 0);
+    int tile_done = 0;
     for (int i = 0; i < riters; i++) {
         if (!proc_alive(hooked)) {
             out("the game process ended before registering\nm2inj: done\n");
             return 1;
         }
         rd(hooked, data, &s, sizeof(s));
+        if (!tile_done && i * POLL_MS >= 3000) {
+            tile_done = 1;
+            (void)tile_shrink(hooked, data - VA_DATA, 1);
+        }
         if (s.seen_calls > 0)
             break;
         sleep_ms(POLL_MS);
         if (i % (8000 / POLL_MS) == (8000 / POLL_MS) - 1)
             out("...hooked pid %d, waiting for its registration (%ds)\n", hooked, (i + 1) * POLL_MS / 1000);
+    }
+    if (!tile_done && proc_alive(hooked)) {
+        /* registered before the 3 s pass: still give the FPS unlocker's write its second look */
+        sleep_ms(3000);
+        (void)tile_shrink(hooked, data - VA_DATA, 1);
     }
     rd(hooked, data, &s, sizeof(s));
     out("seen_calls %lu\n", (unsigned long)s.seen_calls);

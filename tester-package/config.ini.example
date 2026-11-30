@@ -7,6 +7,12 @@
 # --- both builds ---
 # enabled = on                # off: the game's own frames only (frame generation paused)
 # flow = 0                    # Lossless Scaling's optical-flow scale in percent: 50, 75 or 100 (0 = the build's default)
+
+# --- memory (read once, at launch) ---
+# The game uses its whole memory range on a base PS5 / Slim, so frame generation takes its memory out of the game's
+# tile heap (texture streaming). Unset = automatic: 0 on a PS5 Pro, 1280 MiB for the motion-vector build, 640 MiB for
+# the Lossless Scaling build. Lower = more streaming memory for the game; too low and frame generation cannot start.
+# tile_reserve_mb = 1280
 # console_pro = off         # only if the log says the console could not be identified: off = base PS5 / Slim, on = Pro
 
 # --- 40 -> 120 build ---

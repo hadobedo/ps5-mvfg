@@ -75,7 +75,18 @@ reg_entry(uint64_t handle, uint64_t set_index, uint64_t start_index, uint64_t bu
         uint64_t n = s->nbuf > 6 ? 6 : s->nbuf;
         for (uint64_t i = 0; i < n; i++) {
             int64_t phys = 0;
-            s->alloc_rc[i] = ((alloc_t)s->fn_alloc)(0, 0x380000000LL, s->buf_bytes, 0x20000, 12, &phys);
+            int64_t lo = 0, hi = 0x380000000LL;
+            if (s->buf_reserve && s->fn_dms) {
+                /* inside the reserve at the top, so the game's later all-the-rest burst stays one run */
+                typedef int64_t (*dms0_t)(void);
+                const int64_t d = ((dms0_t)s->fn_dms)();
+                const int64_t top = (int64_t)(n * s->buf_bytes) + 0x1000000LL; /* the buffers + 16 MiB, at the very top */
+                if (d > top) {
+                    lo = d - top;
+                    hi = d;
+                }
+            }
+            s->alloc_rc[i] = ((alloc_t)s->fn_alloc)(lo, hi, s->buf_bytes, 0x20000, 12, &phys);
             s->buf_phys[i] = (uint64_t)phys;
             if (s->alloc_rc[i] == 0) {
                 void *v = 0;

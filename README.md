@@ -56,6 +56,11 @@ the game's accounting stays consistent) and build the payload with `SF_POOL_BYTE
 next to the game: the driver maps its own memory). The 11.40 firmware row is in `fw_profiles.h`. The result and the
 remaining artifacts are in `docs/base-ps5-11.40/`.
 
+**Base PS5 without the patch:** the launch hook makes the same block smaller at launch, at all 10 places: by
+1280 MiB for the motion-vector build, 640 MiB for Lossless Scaling, 0 on a Pro (`tile_reserve_mb` in the config).
+If the patch already lowered it, the hook leaves it alone, and it does not touch the sites again once the game has
+sized its block. Tested on a base PS5, 4.51 (the 4.51 row).
+
 **HDR (2026-11-30).** 10-bit display buffers are detected from the game's own buffer: the resolve unpacks the packed
 `2:10:10:10` words and packs its output back the same way. Every released 120 build has done exactly this, v0.2
 included, and that is the path verified in HDR on a PS5 Pro (an 8-bit write instead gave an acid-washed picture on base
