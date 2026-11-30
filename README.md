@@ -61,16 +61,20 @@ remaining artifacts are in `docs/base-ps5-11.40/`.
 If the patch already lowered it, the hook leaves it alone, and it does not touch the sites again once the game has
 sized its block. Tested on a base PS5, 4.51 (the 4.51 row).
 
-**HDR (2026-11-30).** 10-bit display buffers are detected from the game's own buffer: the resolve unpacks the packed
-`2:10:10:10` words and packs its output back the same way. Every released 120 build has done exactly this, v0.2
+**HDR (2026-11-30).** Whether the display buffers are 10-bit is read from the pixel format the game registers them
+with (the reghook copies the attribute at every registration), not guessed from the picture: a picture test took SDR
+frames for 10-bit on a base PS5 at 4.51 and gave a flashing yellow wash. A format this build does not know means real
+frames only and a warning in `ps5-worker.txt`; `hdr = on` / `off` in the config overrides it (as do
+`/data/ps5-fg-hdr` / `ps5-fg-sdr`). The resolve unpacks the packed `2:10:10:10` words and packs its output back the
+same way. Every released 120 build has done exactly this, v0.2
 included, and that is the path verified in HDR on a PS5 Pro (an 8-bit write instead gave an acid-washed picture on base
 PS5s). mvfg is selected automatically in HDR; LSFG's chain blends the packed words as four bytes. **Experimental,
 opt-in:** with `/data/ps5-fg-lsfg-hdr` (live) the 120 build's LSFG reads and writes its frame and output views as
 `2_10_10_10` (`native/m3b3/lsfg_hdr.inc`), and HDR then no longer selects mvfg by itself - the `ps5-fg-mvfg` flag
 decides, as in SDR (a console where that path cannot work falls back to mvfg). Tested only on a base PS5 at 13.60 with
 the unmodified game, one generated frame per real one. The frozen `VARIANT=60` payload does not have it: its LSFG
-still flashes green in HDR. Set HDR before launching the game: switching it in-game pauses frame generation (the
-game's own frames are shown) until it is switched back.
+still flashes green in HDR. If the game registers display buffers in another format than ours were registered with,
+frame generation pauses (the game's own frames are shown) until the formats match again.
 
 **11.60 backports that keep PSSR** (the game check fails and the game uses PSSR's upscaler instead of the fallback
 the frame generation reads): apply the **"PSSR off"** patch first. Either the PS Patch System entry in

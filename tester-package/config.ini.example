@@ -16,5 +16,8 @@
 # console_pro = off         # only if the log says the console could not be identified: off = base PS5 / Slim, on = Pro
 
 # --- 40 -> 120 build ---
+# HDR output is not a setting: it is the pixel format the game registers its display buffers with (logged in
+# ps5-worker.txt).
+# hdr = on                  # only if the log warns about an unknown pixel format: on = HDR, off = SDR (overrides it)
 # suspend_points = off        # the driver's suspend point after each step (off is what the 40 -> 120 build was tuned with)
 # gens = -1                   # generated frames per real frame: -1 = from the display (2 at 120 Hz), or 0, 1, 2

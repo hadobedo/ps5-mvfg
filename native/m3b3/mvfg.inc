@@ -38,11 +38,11 @@ static volatile bool g_fg_hud_mask = true;
  * panel-shaped box cut the rim icons in half). /data/ps5-fg-huddetect (live) turns #27's check on instead. */
 static volatile bool g_fg_hud_always = true;
 /* HDR output: the game's display buffers are 2:10:10:10 words instead of four bytes, and the resolve pass unpacks
- * them itself (mvfg.comp px(); the images stay R8G8B8A8 - the same 32 bits). Found from the game's own buffer
- * (mvfg_detect_hdr); /data/ps5-fg-hdr and /data/ps5-fg-sdr force it either way. LSFG's passes do not know the
- * layout - lsfg_hdr.inc reads and writes them as 2_10_10_10 for it (below; opt-in: /data/ps5-fg-lsfg-hdr). */
+ * them itself (mvfg.comp px(); the images stay R8G8B8A8 - the same 32 bits). Which one is not guessed from the
+ * picture: it is the pixel format the game registered its display buffers with (mvfg_registered_hdr below). Config
+ * hdr = on / off (or /data/ps5-fg-hdr, /data/ps5-fg-sdr) forces it either way. LSFG's passes do not know the layout -
+ * lsfg_hdr.inc reads and writes them as 2_10_10_10 for it (below; opt-in: /data/ps5-fg-lsfg-hdr). */
 static volatile bool g_fg_hdr = false;
-static int g_fg_hdr_votes = 0;
 /* LSFG with 10-bit buffers (OPT-IN: /data/ps5-fg-lsfg-hdr, live, turns it on): its frame and output views are read
  * and written as 2_10_10_10 (lsfg_hdr.inc), so HDR no longer selects mvfg by itself - the mvfg flag decides, as in
  * SDR. Off (the default), or when that path cannot work here (lsfg_hdr_unavailable), HDR selects mvfg. Tested only
@@ -50,31 +50,29 @@ static int g_fg_hdr_votes = 0;
 static volatile bool g_fg_lsfg_hdr = false;
 static bool lsfg_hdr_unavailable(void); /* lsfg_hdr.inc: the 10-bit path cannot work here -> HDR selects mvfg */
 
-/* 1 = 10-bit, 0 = 8-bit, -1 = cannot tell. The top byte of a pixel: 8-bit buffers carry alpha there (0xff, or 0x00,
- * or anything if the game left a value in alpha); a 10-bit pixel has its 2-bit alpha in the top two bits (opaque:
- * the byte is >= 0xc0) over six bits of a colour channel, so it varies with the picture. Opaque 10-bit: nearly every
- * sampled byte >= 0xc0 and not nearly all 0xff. Read-only, 4096 pixels spread over the buffer. */
-static int mvfg_detect_hdr(void)
+/* SceVideoOutBufferAttribute2.pixelFormat (+0x20), the value the display itself reads, as the reghook copied it at
+ * RegisterBuffers2 (reg_shared attr0 = the first call, attr1 = the latest). 0x80.. = 8 bits per channel (this game in
+ * SDR: 0x8000000022000000, R8_G8_B8_A8_SRGB), 0x81.. = 10 bits (B10_G10_R10_A2_BT2100_PQ 0x8100070400000000 and the
+ * like). 1 = 10-bit, 0 = 8-bit, -1 = a format the passes cannot read (16-bit float) or none recorded; *format = the
+ * value. (A test of the pixels' top bytes took 8-bit SDR frames for 10-bit on a base PS5 at 4.51 - scenes whose alpha
+ * was not rounded to 2 bits - and unpacked them as 2:10:10:10: a flashing yellow picture until the game was closed.) */
+static int mvfg_registered_hdr(uint64_t *format)
 {
-    const volatile uint8_t *b = (const volatile uint8_t *)(uintptr_t)game_buf(0);
-    if (!b)
+    const volatile struct reg_shared *reg = (const volatile struct reg_shared *)REG_STRUCT_ADDR;
+    *format = 0;
+    if (reg->magic != REG_MAGIC_MIRROR || !reg->first_attr_seen)
         return -1;
-    const uint32_t npx = 3840u * 2176u, n = 4096u;
-    uint32_t ge_c0 = 0, ff = 0;
-    for (uint32_t i = 0; i < n; i++)
+    const uint64_t fmt = reg->seen_calls > 1 && reg->attr1[4] ? reg->attr1[4] : reg->attr0[4];
+    *format = fmt;
+    switch (fmt >> 56)
     {
-        const uint32_t px = (uint32_t)(((uint64_t)i * 2654435761ull + 12345ull) % npx);
-        const uint8_t top = b[(size_t)px * 4u + 3u];
-        ge_c0 += top >= 0xc0u;
-        ff += top == 0xffu;
-    }
-    /* not every pixel: the buffer is 2176 rows for a 2160-row picture, and the 16 spare rows stay zero (the first
-     * version asked for all of them and never saw a 10-bit buffer) */
-    if (ge_c0 >= n * 19u / 20u && ff < n * 9u / 10u)
-        return 1;
-    if (ff >= n * 19u / 20u || ge_c0 < n / 2u)
+    case 0x80u:
         return 0;
-    return -1;
+    case 0x81u:
+        return 1;
+    default:
+        return -1;
+    }
 }
 /* menus (HANDOFF item 53): the game does not call its upscaler there, so the motion stays the last world frame's.
  * FG_STALE_RUN blocks in a row without a new apply call -> the snapshot is tagged STALE and the generated frames are the
@@ -93,7 +91,7 @@ static uint64_t g_fg_cuts_seen = 0, g_fg_cut_blocks = 0;
 static bool g_fg_ready = false;
 static volatile bool g_fg_on = false;
 static volatile bool g_fg_copy = false;    /* copy the real frame into our display buffers (generation off) */
-static volatile bool g_fg_hdr_voted = false; /* the 10-bit detector has given a definite answer (or a flag forced it) */
+static volatile bool g_fg_hdr_known = false; /* a readable registered format is known (or the config forces it) */
 /* Our 4 display buffers keep the pixel format of the registration they were appended to (the reghook passes the
  * game's attribute of that call). The game can switch HDR in its own settings without registering again (owner,
  * 2026-11-30: HDR -> SDR in-game, the detector voted 8-bit, our buffers still showed as 10-bit - a broken picture
@@ -103,7 +101,6 @@ static volatile bool g_fg_hdr_voted = false; /* the 10-bit detector has given a 
  * registration in the new one, and it re-arms. */
 static int g_fg_reg_fmt = -1;               /* our buffers as registered: 1 = 10-bit, 0 = 8-bit, -1 = not known yet */
 static uint64_t g_fg_reg_expands = ~0ull;   /* the reghook's expand_count g_fg_reg_fmt belongs to */
-static uint64_t g_fg_reg_change_tsc = 0;    /* when expand_count last changed after the load (0 = not since) */
 static volatile bool g_fg_fmt_block = false; /* the game's format differs from ours: do not present ours */
 static uint64_t g_fg_fmt_blocks = 0;        /* times it blocked */
 static uint64_t g_fg_last_seq = ~0ull; /* the last block that recorded a snapshot (seq) */
@@ -419,39 +416,29 @@ static void mvfg_log_reg(const char *why)
          (unsigned long long)r->attr1[7]);
 }
 
-/* after the detector, every poll: the format our buffers were registered with vs the game's now (g_fg_fmt_block) */
-static void mvfg_check_reg_format(void)
+/* every poll, after the registered format is read: the format our buffers were registered with vs the game's latest */
+static void mvfg_check_reg_format(int registered, bool forced)
 {
     const volatile struct reg_shared *r = (const volatile struct reg_shared *)REG_STRUCT_ADDR;
     const uint64_t ex = r->magic == REG_MAGIC ? r->expand_count : 0;
-    const uint64_t now = tsc();
     if (ex != g_fg_reg_expands)
     {
         if (g_fg_reg_expands != ~0ull)
-        {
-            g_fg_reg_change_tsc = now | 1u; /* never 0 */
             mvfg_log_reg("our buffers were registered again");
-        }
         g_fg_reg_expands = ex;
-        g_fg_reg_fmt = -1;
-    }
-    /* learned only from a settled answer: the detector has voted and has no change pending, and a new registration is
-     * at least 2 s old (the game may still present the old format right after it) */
-    if (g_fg_reg_fmt < 0 && g_fg_hdr_voted && g_fg_hdr_votes == 0 &&
-        (g_fg_reg_change_tsc == 0 || TSC_NS(g_fg_reg_change_tsc, now) > 2000000000ull))
-    {
-        g_fg_reg_fmt = g_fg_hdr ? 1 : 0;
+        /* a combined registration appends ours with that call's attribute: theirs is ours now */
+        g_fg_reg_fmt = registered;
         flog("/data/ps5-worker.txt", "live: our display buffers are registered as %s\n",
-             g_fg_reg_fmt ? "10-bit (HDR)" : "8-bit (SDR)");
+             registered == 1 ? "10-bit (HDR)" : registered == 0 ? "8-bit (SDR)" : "a format the passes cannot read");
     }
-    const bool block = g_fg_reg_fmt >= 0 && (g_fg_hdr ? 1 : 0) != g_fg_reg_fmt;
+    const bool block = !forced && g_fg_reg_fmt >= 0 && registered >= 0 && registered != g_fg_reg_fmt;
     if (block == g_fg_fmt_block)
         return;
     g_fg_fmt_block = block;
     g_fg_fmt_blocks += block ? 1u : 0u;
     flog("/data/ps5-worker.txt", "live: %s\n",
-         block ? "the game's display buffers changed format (HDR switched in-game?) but ours are still registered "
-                 "with the old one: frame generation PAUSED, the game's own frames are shown"
+         block ? "the game registered display buffers in another format but ours are still registered with the old "
+                 "one: frame generation PAUSED, the game's own frames are shown"
                : "the game's display buffers match ours again: frame generation can re-arm");
     mvfg_log_reg(block ? "format changed" : "format matches");
 }
@@ -475,34 +462,43 @@ static void mvfg_poll(void)
                     : "only while the minimap / compass is seen on screen (/data/ps5-fg-huddetect)");
     }
     {
-        bool hdr = g_fg_hdr;
-        const char *how = "found from the game's buffer";
-        const bool forced_hdr = stat("/data/ps5-fg-hdr", &st) == 0;
-        if (forced_hdr)
-            hdr = true, how = "forced by /data/ps5-fg-hdr", g_fg_hdr_voted = true;
-        else if (stat("/data/ps5-fg-sdr", &st) == 0)
-            hdr = false, how = "forced by /data/ps5-fg-sdr", g_fg_hdr_voted = true;
-        else
+        /* the registered pixel format, every poll: a later registration (HDR switched on or off) is followed at once */
+        uint64_t fmt = 0;
+        const int registered = mvfg_registered_hdr(&fmt);
+        static uint64_t logged_fmt = ~0ull;
+        if (fmt != logged_fmt)
         {
-            /* three polls in a row must agree before it changes (a black or a white screen says nothing). Until the
-             * detector says something definite, generation stays in copy mode - a guess here writes garbage into our
-             * display buffers and the game keeps presenting them. */
-            const int d = mvfg_detect_hdr();
-            if (d >= 0)
-                g_fg_hdr_voted = true;
-            if (d < 0 || (d == 1) == g_fg_hdr)
-                g_fg_hdr_votes = 0;
-            else if (++g_fg_hdr_votes >= 3)
-                hdr = d == 1, g_fg_hdr_votes = 0;
+            logged_fmt = fmt;
+            flog("/data/ps5-worker.txt", "live: the game's display buffers are pixel format %#llx: %s\n",
+                 (unsigned long long)fmt,
+                 registered == 1   ? "10-bit (HDR output), unpacked in the resolve pass"
+                 : registered == 0 ? "8-bit (SDR output)"
+                 : fmt             ? "not one the passes read, real frames only"
+                                   : "none recorded yet, real frames only");
         }
-        if (hdr != g_fg_hdr)
+        /* the manual override for a format we have not seen (e.g. one never logged on a PS5 Pro): config hdr = on / off,
+         * or /data/ps5-fg-hdr / ps5-fg-sdr. Never a guess from the picture. */
+        const int forced = fgcfg_int("hdr", fgcfg_legacy("/data/ps5-fg-hdr") ? 1 : (fgcfg_legacy("/data/ps5-fg-sdr") ? 0 : -1));
+        static int logged_forced = -2;
+        if (forced != logged_forced)
         {
-            g_fg_hdr = hdr;
-            flog("/data/ps5-worker.txt", "live: mvfg display buffers are %s (%s)\n",
-                 hdr ? "10-bit (HDR output): unpacked in the resolve pass" : "8-bit (SDR output)", how);
+            logged_forced = forced;
+            if (forced == 0 || forced == 1)
+                flog("/data/ps5-worker.txt", "live: HDR forced %s by the config (hdr = %s), whatever the registered format\n",
+                     forced ? "on (10-bit)" : "off (8-bit)", forced ? "on" : "off");
+            else if (registered < 0 && fmt)
+                flog("/data/ps5-worker.txt", "live: WARNING pixel format %#llx is not one this build knows: real frames only. "
+                     "If the picture is SDR set hdr = off in /data/ps5-mvfg/config.ini, if HDR hdr = on (and please report the "
+                     "format)\n", (unsigned long long)fmt);
         }
+        const bool force = forced == 0 || forced == 1;
+        g_fg_hdr_known = force || registered >= 0;
+        if (force)
+            g_fg_hdr = forced == 1;
+        else if (registered >= 0)
+            g_fg_hdr = registered == 1;
+        mvfg_check_reg_format(registered, force);
     }
-    mvfg_check_reg_format();
     const bool stale_on = stat("/data/ps5-fg-nostale", &st) != 0;
     if (stale_on != g_fg_stale_on)
     {
@@ -537,7 +533,7 @@ static void mvfg_poll(void)
 #else
     const bool want = g_fg_ready && (mvfg_flag || (g_fg_hdr && (!g_fg_lsfg_hdr || lsfg_hdr_unavailable())));
 #endif
-    g_fg_copy = !g_fg_hdr_voted;
+    g_fg_copy = !g_fg_hdr_known; /* no readable format yet: the real frame through, never a guess */
     if (want == g_fg_on)
         return;
     g_fg_on = want;
