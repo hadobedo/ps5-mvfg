@@ -102,7 +102,8 @@ static void menu_read_switches(void)
     g_pval[PI_BLUR] = flag_on("patch-noblur") ? 1 : 0;
     g_pval[PI_PSSR] = flag_on("patch-pssr-off") ? 1 : 0;
     g_pval[PI_FPSCOUNTER] = flag_on("patch-fpscounter") ? 1 : 0;
-    g_pval[PI_GPUMEM] = flag_on("patch-gpumem") ? 1 : 0;
+    /* GPU memory: AUTO (no switch: m2inj's tile-heap reserve), STOCK, -1 GIB (the patch); m2inj reads both at launch */
+    g_pval[PI_GPUMEM] = flag_on("patch-gpumem") ? 2 : flag_on("gpumem-stock") ? 1 : 0;
     g_pval[PI_SKIPINTRO] = flag_on("patch-skipintro") ? 1 : 0;
     g_pval[PI_CLOSEFIX] = flag_on("patch-closefix") ? 1 : 0;
 }
@@ -129,7 +130,8 @@ static void menu_write_switches(void)
     flag_set("patch-noblur", g_pval[PI_BLUR] == 1);
     flag_set("patch-pssr-off", g_pval[PI_PSSR] == 1);
     flag_set("patch-fpscounter", g_pval[PI_FPSCOUNTER] == 1);
-    flag_set("patch-gpumem", g_pval[PI_GPUMEM] == 1);
+    flag_set("gpumem-stock", g_pval[PI_GPUMEM] == 1);
+    flag_set("patch-gpumem", g_pval[PI_GPUMEM] == 2);
     flag_set("patch-skipintro", g_pval[PI_SKIPINTRO] == 1);
     flag_set("patch-closefix", g_pval[PI_CLOSEFIX] == 1);
 }

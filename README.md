@@ -46,7 +46,7 @@ values (the same as every row except 13.00) and logs it as untested.
 |---|---|
 | 4.50 (base PS5) | runs (one console, 229 s, 29.9 real + 59.4 generated fps at 119.88 Hz). Short session and visual quality unconfirmed, so `tested = 0`. Needs the base PS5 memory patch and `SF_POOL_BYTES=0`; see `docs/base-ps5-4.50/`. |
 | 13.00 | tested (the original values) |
-| 4.51 | runs (base PS5, 40 → 120 with motion vectors, SDR and HDR, VI-Patch loaded), so far with the tile-heap reserve (#41) or the "GPU memory -1 GiB" patch: `tested = 0` until both are in |
+| 4.51 | tested (base PS5, 40 → 120 with motion vectors, SDR and HDR, VI-Patch loaded, with the tile-heap reserve below) |
 | 6.02 | runs (base PS5, 40 → 120 with motion vectors, `pssroff.elf` sent first, with the tile-heap reserve; reported by a tester), so `tested = 0` |
 | 8.00 | runs (one base PS5, 40 → 120 at 120 Hz, with the tile-heap reserve; its backport leaves the PSSR check live, accepted on a base PS5), so `tested = 0` |
 | 11.60 | runs (one PS5 Pro, 40 → 120), with "PSSR off" on backports that keep PSSR; flicker and FPS drops not solved yet, so `tested = 0` |
@@ -59,6 +59,12 @@ generation)"** from `patches/PPSA38500.xml` (it makes that block 1 GiB smaller a
 the game's accounting stays consistent) and build the payload with `SF_POOL_BYTES=0` (no 1.25 GiB device-memory pool
 next to the game: the driver maps its own memory). The 11.40 firmware row is in `fw_profiles.h`. The result and the
 remaining artifacts are in `docs/base-ps5-11.40/`.
+
+**Base PS5 without the patch:** the menu's **GPU memory** item (Game patches page) is one setting for this. **AUTO**,
+the default, has the launch hook make the same block smaller at launch, at the patch's 10 places: by 1280 MiB for the
+motion-vector build, 640 MiB for Lossless Scaling, nothing on a Pro. **-1 GIB** is the patch, **STOCK** leaves the
+block alone. If the block is already lowered, the hook leaves it, and it does not touch the sites again once the game
+has sized its block. Tested on a base PS5, 4.51 (the 4.51 row).
 
 **HDR (2026-11-30).** 10-bit display buffers are detected from the game's own buffer: the resolve unpacks the packed
 `2:10:10:10` words and packs its output back the same way. Every released 120 build has done exactly this, v0.2

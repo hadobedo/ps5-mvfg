@@ -69,8 +69,7 @@ static const struct fw_profile FW_PROFILES[] = {
      * when m2inj arms (it forwards to 0x800209600), so no fallback; 4 buffers of type 12 and no early module region, as
      * every session there ran. Many full 40 -> 120 motion-vector sessions (SDR and HDR, res_pct 50 and 67), with the
      * tile-heap reserve (m2inj tile_shrink) that a base PS5 needs to fit frame generation at all. */
-    /* tested = 0 here: those sessions also needed the tile-heap reserve (m2inj tile_shrink), which comes with it */
-    {0x04510000u, "4.51", 0, 0, 4, 12, 0},
+    {0x04510000u, "4.51", 1, 0, 4, 12, 0},
     /* 8.00: the 4.51 / 11.40 recipe (alloc2 fallback 0 is always safe); ran on one base PS5 (its backport leaves the
      * PSSR check live), so tested = 0 */
     {0x08000000u, "8.00", 0, 0, 4, 12, 0},

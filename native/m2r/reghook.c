@@ -75,7 +75,20 @@ reg_entry(uint64_t handle, uint64_t set_index, uint64_t start_index, uint64_t bu
         uint64_t n = s->nbuf > 6 ? 6 : s->nbuf;
         for (uint64_t i = 0; i < n; i++) {
             int64_t phys = 0;
-            s->alloc_rc[i] = ((alloc_t)s->fn_alloc)(0, 0x380000000LL, s->buf_bytes, 0x20000, 12, &phys);
+            int64_t lo = 0, hi = 0x380000000LL;
+            if (s->buf_reserve && s->fn_dms) {
+                /* inside the reserve at the top, so the game's later all-the-rest burst stays one run */
+                typedef int64_t (*dms0_t)(void);
+                const int64_t d = ((dms0_t)s->fn_dms)();
+                const int64_t top = (int64_t)(n * s->buf_bytes) + 0x1000000LL; /* the buffers + 16 MiB, at the very top */
+                if (d > top) {
+                    lo = d - top;
+                    hi = d;
+                }
+            }
+            s->alloc_rc[i] = ((alloc_t)s->fn_alloc)(lo, hi, s->buf_bytes, 0x20000, 12, &phys);
+            if (s->alloc_rc[i] != 0 && lo != 0) /* no room at the top: anywhere, as without the reserve */
+                s->alloc_rc[i] = ((alloc_t)s->fn_alloc)(0, 0x380000000LL, s->buf_bytes, 0x20000, 12, &phys);
             s->buf_phys[i] = (uint64_t)phys;
             if (s->alloc_rc[i] == 0) {
                 void *v = 0;
@@ -111,7 +124,11 @@ reg_entry(uint64_t handle, uint64_t set_index, uint64_t start_index, uint64_t bu
 
     const int same_as_first = s->expanded && (uint64_t)handle == s->first_handle &&
                               (uint64_t)set_index == s->first_set && (uint64_t)start_index == s->first_start;
-    if (s->want_expand && s->alloc_done && attr && (!s->expanded || same_as_first)) {
+    int bufs_ok = 1; /* every one of our buffers allocated and mapped: never append an address of 0 */
+    for (uint64_t i = 0; i < (s->nbuf > 6 ? 6 : s->nbuf); i++)
+        if (!s->buf_virt[i])
+            bufs_ok = 0;
+    if (s->want_expand && s->alloc_done && bufs_ok && attr && (!s->expanded || same_as_first)) {
         /* Register the game's buffers AND ours in the game's own single call: copy the game's records, append ours,
          * and call RegisterBuffers2 once with the larger count. This is the normal multi-buffer path (not a second
          * registration), so the system accepts it. Done again on every later registration of the same handle/set/
