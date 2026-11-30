@@ -11,12 +11,14 @@
 // passes: 0 snap, 1 prep (3x3 nearest-depth dilation; clears), 2 scatter keys (B's texels to time t, 2x2 footprint,
 // atomicMax of depth: the nearest wins), 3 scatter motion (the winners), 4 pyramid down (farthest valid child),
 // 5 pyramid up (holes take the parent), 6 resolve (4K: two bilinear fetches, A-depth visibility, HUD keep),
-// 7 HUD check (one invocation, before the resolves: is the minimap / compass up? -> tags.tag[3]).
+// 7 HUD check (one invocation, before the resolves: is the minimap / compass up? -> tags.tag[3]),
+// 8 snap at the game's upscaler (inserted into the game's command buffer right after its apply; then pass 0 only tags).
 #extension GL_EXT_samplerless_texture_functions : require
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
-const uint RW = 2560u, RH = 1440u, RN = RW * RH;
-const float S = 1.5;
+/* the buffers hold up to 2560x1440 with a fixed stride (SW); the live render size and the 4K scale come in the push
+ * constants (pc.rw, pc.rh, pc.s) from the motion texture's own descriptor, so any res_pct works */
+const uint SW = 2560u, SH = 1440u, SN = SW * SH;
 const float NEAR = 0.05;
 
 layout(push_constant) uniform PC
@@ -32,8 +34,15 @@ layout(push_constant) uniform PC
                    //   bit 4 = the boxes are always on (/data/ps5-fg-hudalways; off by default), the
                    //   minimap's with its full rectangle, and pass 7's minimap / compass check is skipped
     uint stale;  // snap: bit 0 = the game sent no new motion lately (a menu: its upscaler does not run) -> tag STALE;
-                 //       bit 1 = this frame starts a camera cut (the game reset its upscaler's history) -> tag CUT
+                 //       bit 1 = this frame starts a camera cut (the game reset its upscaler's history) -> tag CUT;
+                 //       bit 2 = the snapshot is taken at the game's upscaler (PASS 8): pass 0 writes nothing
+    uint rw;     // the live render size (<= SW x SH)
+    uint rh;
+    float s;     // 4K pixels per render pixel (3840 / rw)
 } pc;
+#define RW pc.rw
+#define RH pc.rh
+#define S pc.s
 
 uint slot_of(uint frame) { return frame % 3u; }
 /* a slot whose motion is left over from the last world frame (menus, HANDOFF item 53): tagged frame | STALE */
@@ -52,12 +61,36 @@ void main()
     const uvec2 o = gl_GlobalInvocationID.xy;
     if (o.x >= RW || o.y >= RH)
         return;
+    /* stale bit 2: the snapshot is taken at the game's upscaler instead (PASS 8) */
+    if ((pc.stale & 4u) != 0u)
+        return;
     const vec2 mv = texelFetch(motion_tex, ivec2(o), 0).xy;
     const float d = texelFetch(depth_tex, ivec2(o), 0).x;
     const uint slot = slot_of(pc.seq + 1u);
-    snap.px[slot * RN + o.y * RW + o.x] = uvec2(packHalf2x16(mv), floatBitsToUint(d));
+    snap.px[slot * SN + o.y * SW + o.x] = uvec2(packHalf2x16(mv), floatBitsToUint(d));
     if (o.x == 0u && o.y == 0u)
         tags.tag[slot] = (pc.seq + 1u) | ((pc.stale & 1u) != 0u ? STALE : ((pc.stale & 2u) != 0u ? CUT : 0u));
+}
+#elif PASS == 8 // ---------------- snap at the upscaler: inserted into the game's DCB right after its apply ----------------
+/* At the flip the motion target can already hold another pass's data (res_pct 50: 2 % NaN, vectors of 40,000 px - the
+ * game reuses its memory between the upscaler and the flip), so the module's apply hook copies this block into the
+ * game's command stream right after the upscaler's own work. Slot = pc.half_ (one block per slot, built ahead); the
+ * frame it is (and its CUT bit) is the word the CPU wrote at tag[12 + slot] just before inserting it. */
+layout(set = 0, binding = 0) uniform texture2D motion_tex;
+layout(set = 0, binding = 1) uniform texture2D depth_tex;
+layout(std430, set = 0, binding = 2) writeonly buffer Snap { uvec2 px[]; } snap;
+layout(std430, set = 0, binding = 3) buffer Tags { uint tag[16]; } tags;
+void main()
+{
+    const uvec2 o = gl_GlobalInvocationID.xy;
+    if (o.x >= RW || o.y >= RH)
+        return;
+    const uint slot = pc.half_;
+    const vec2 mv = texelFetch(motion_tex, ivec2(o), 0).xy;
+    const float d = texelFetch(depth_tex, ivec2(o), 0).x;
+    snap.px[slot * SN + o.y * SW + o.x] = uvec2(packHalf2x16(mv), floatBitsToUint(d));
+    if (o.x == 0u && o.y == 0u)
+        tags.tag[slot] = tags.tag[12u + slot];
 }
 #elif PASS == 1 // ---------------- prep: dilate frame j's motion by nearest depth; clear keys + level 0 ----------------
 layout(std430, set = 0, binding = 0) readonly buffer Snap { uvec2 px[]; } snap;
@@ -68,16 +101,28 @@ layout(set = 0, binding = 4, rgba16f) uniform writeonly image2D lvl0b;
 void main()
 {
     const ivec2 o = ivec2(gl_GlobalInvocationID.xy);
-    if (o.x >= int(RW) || o.y >= int(RH))
+    if (o.x >= int(SW) || o.y >= int(SH))
         return;
-    const uint base = slot_of(pc.seq) * RN;
+    /* the whole buffer is cleared, not just the live size: the pyramid reads all of level 0, and a smaller size after a
+     * larger one must not find the old texels there */
+    const uint i = uint(o.y) * SW + uint(o.x);
+    keys.k[i] = 0u;
+    keys.k[SN + i] = 0u;
+    imageStore(lvl0a, o, vec4(0.0));
+    imageStore(lvl0b, o, vec4(0.0));
+    if (o.x >= int(RW) || o.y >= int(RH))
+    {
+        imageStore(dil, o, vec4(0.0));
+        return;
+    }
+    const uint base = slot_of(pc.seq) * SN;
     float bd = -1.0;
     vec2 bm = vec2(0.0);
     for (int dy = -1; dy <= 1; ++dy)
         for (int dx = -1; dx <= 1; ++dx)
         {
             const ivec2 q = clamp(o + ivec2(dx, dy), ivec2(0), ivec2(RW - 1u, RH - 1u));
-            const uvec2 w = snap.px[base + uint(q.y) * RW + uint(q.x)];
+            const uvec2 w = snap.px[base + uint(q.y) * SW + uint(q.x)];
             const float d = uintBitsToFloat(w.y);
             if (d > bd)
             {
@@ -86,11 +131,6 @@ void main()
             }
         }
     imageStore(dil, o, vec4(bm, max(bd, 0.0), 1.0));
-    const uint i = uint(o.y) * RW + uint(o.x);
-    keys.k[i] = 0u;
-    keys.k[RN + i] = 0u;
-    imageStore(lvl0a, o, vec4(0.0));
-    imageStore(lvl0b, o, vec4(0.0));
 }
 #elif PASS == 2 || PASS == 3 // ---------------- scatter: B's texels to their place at time t ----------------
 layout(set = 0, binding = 0, rgba16f) uniform readonly image2D dil;
@@ -107,7 +147,7 @@ void splat(uint which, vec2 pos, uint key, vec4 v)
         const ivec2 q = f + ivec2(j & 1, j >> 1);
         if (q.x < 0 || q.y < 0 || q.x >= int(RW) || q.y >= int(RH))
             continue;
-        const uint i = which * RN + uint(q.y) * RW + uint(q.x);
+        const uint i = which * SN + uint(q.y) * SW + uint(q.x);
 #if PASS == 2
         atomicMax(keys.k[i], key);
 #else
@@ -588,7 +628,7 @@ void main()
     const ivec2 r = clamp(ivec2(vec2(p) / S), ivec2(0), ivec2(RW - 1u, RH - 1u));
     const vec4 v = imageLoad(lvl0, r);
     const vec2 m = v.xy * S;
-    const bool hole = keys.k[pc.half_ * RN + uint(r.y) * RW + uint(r.x)] == 0u;
+    const bool hole = keys.k[pc.half_ * SN + uint(r.y) * SW + uint(r.x)] == 0u;
     const vec2 c = vec2(p) + 0.5;
     const vec2 qA = c + pc.t * m;
     const vec2 qB = c - (1.0 - pc.t) * m;
@@ -603,7 +643,7 @@ void main()
     {
         /* is the point hidden in A by something nearer? (frame j-1's depth, snapshotted two blocks ago) */
         const ivec2 ra = clamp(ivec2(qA / S), ivec2(0), ivec2(RW - 1u, RH - 1u));
-        const float dA = uintBitsToFloat(snap.px[slot_of(prev) * RN + uint(ra.y) * RW + uint(ra.x)].y);
+        const float dA = uintBitsToFloat(snap.px[slot_of(prev) * SN + uint(ra.y) * SW + uint(ra.x)].y);
         /* polish round 1 (HANDOFF item 52): tighter (a car's bumper is only ~7 % nearer than the road just behind
          * it: 0.9 / 0.15 m let it through) and two-sided (A showing something much FARTHER than the point there
          * means the point was not there). Offline: deck frame 2851 error 17.28 -> 16.70, driving unchanged. */
@@ -620,7 +660,7 @@ void main()
             {
                 const ivec2 rn = clamp(ra + ivec2(k == 0 ? 1 : (k == 1 ? -1 : 0), k == 2 ? 1 : (k == 3 ? -1 : 0)),
                                        ivec2(0), ivec2(RW - 1u, RH - 1u));
-                dn = max(dn, uintBitsToFloat(snap.px[slot_of(prev) * RN + uint(rn.y) * RW + uint(rn.x)].y));
+                dn = max(dn, uintBitsToFloat(snap.px[slot_of(prev) * SN + uint(rn.y) * SW + uint(rn.x)].y));
             }
             visA = metres(dn) > zP * 0.90 - 0.05;
         }
