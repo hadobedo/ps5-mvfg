@@ -56,12 +56,17 @@ extern const unsigned char _binary_lossless_bin_end[];
 #define AUTHID_DEBUGGER UINT64_C(0x4800000000010003)
 #define VA_SF_STUB 0x8f69210u
 #define VA_SF_GOT 0xa3eb6c0u
-#define VA_CAVE 0x8f6b000u
-#define VA_CAVE_END 0x8f6c000u
+#define VA_CAVE 0x8f6b8d0u      /* moved: vi-patch blocks at 0x8f6b880 and 0x8f6bfa8 */
+#define VA_CAVE_END 0x8f6bfa8u
 #define VA_DATA 0xe7c7000u
 #define VA_REG_DATA 0xe7c6000u /* the reghook's reg_shared (m2r), for the pre-allocated module region */
 #define VA_EBOOT_END 0xe7c8000u
-#define THREAD_ENTRY_OFF 0x400u
+#define THREAD_ENTRY_OFF 0x2c0u /* threadblob relinked without its 0x400 pad (__thread_entry) */
+#ifndef THREADBLOB_BLOB_ENTRY_OFF
+#error "threadblob_blob.h has no entry offset: rebuild it with m3b2/build-blobs.sh"
+#endif
+_Static_assert(THREAD_ENTRY_OFF == THREADBLOB_BLOB_ENTRY_OFF, "THREAD_ENTRY_OFF is not threadblob's __thread_entry: rebuild or update it");
+_Static_assert(sizeof(threadblob_blob) <= 0x6d8u, "threadblob does not fit its cave");
 #define MARKER_PATH "/data/ps5-lsfg-ok.txt"
 #define RUN_ENTRY 1 /* 0 = dry run: load + relocate + resolve imports, but do NOT call module_start */
 /* M3e in-process load (default 1): build the fully-relocated image in the payload's OWN memory, write
@@ -257,6 +262,22 @@ static int wr(pid_t pid, uintptr_t addr, const void *src, size_t n, const char *
         out("  %s: %zu bytes at %#lx %s\n", what, n, (unsigned long)addr, ok ? "written" : "FAILED");
     return ok ? 0 : -1;
 }
+/* A write into the game's code pages: the bytes around [addr, addr + n) are read from the game first and the write is
+ * made from that copy, so a kernel that copies more than n (seen on a PS5 Pro, 13.60: the payload's own data after
+ * the source buffer landed in the cave gap) only writes back the game's own bytes. */
+static int wr_code(pid_t pid, uintptr_t addr, const void *src, size_t n, const char *what) {
+    const uintptr_t lo = addr & ~(uintptr_t)0xfff, hi = (addr + n + 0xfff) & ~(uintptr_t)0xfff;
+    uint8_t *page = malloc(hi - lo);
+    if (!page)
+        return -1;
+    int r = -1;
+    if (rd(pid, lo, page, hi - lo) == 0) {
+        memcpy(page + (addr - lo), src, n);
+        r = wr(pid, addr, page + (addr - lo), n, what);
+    }
+    free(page);
+    return r;
+}
 static int set_got(pid_t pid, uintptr_t got, uint64_t value, const char *what) {
     int stopped = (kill(pid, SIGSTOP) == 0);
     if (stopped)
@@ -351,7 +372,7 @@ int main(void) {
             out("wrote /data/ps5-lsfg/Lossless.dll (%zu bytes)\n", off);
         }
     }
-#else
+#elif !defined(ONE_LSFG_OPTIONAL) || !ONE_LSFG_OPTIONAL
     out("using the Lossless.dll already in /data/ps5-lsfg (not embedded in this build)\n");
 #endif
 
@@ -593,7 +614,7 @@ dyn_done:
         }
     }
     if (wr(pid, data, &s, sizeof(s), "shared struct") != 0 ||
-        wr(pid, cave, blob, threadblob_blob_len, "threadblob") != 0) {
+        wr_code(pid, cave, blob, threadblob_blob_len, "threadblob") != 0) {
         out("ABORT: install writes failed\nm3b2c: done\n");
         return 1;
     }
@@ -866,11 +887,33 @@ dyn_done:
 
     /* ---- permissions: whole-region RWX (data writable AND executable, for the driver's globals) ---- */
     {
-        const int mp = kernel_mprotect(pid, (intptr_t)ldbase, total_size, PROT_READ | PROT_WRITE | PROT_EXEC);
+        int mp = kernel_mprotect(pid, (intptr_t)ldbase, total_size, PROT_READ | PROT_WRITE | PROT_EXEC);
         out("  mprotect whole region %#lx..%#lx RWX -> %d\n", (unsigned long)ldbase,
             (unsigned long)(ldbase + total_size), mp);
-        if (mp != 0)
-            out("  WARNING: whole-region mprotect failed\n");
+        for (int tries = 0; mp != 0 && tries < 5; tries++) { /* it failed once on 4.51; retry */
+            sleep_ms(200);
+            mp = kernel_mprotect(pid, (intptr_t)ldbase, total_size, PROT_READ | PROT_WRITE | PROT_EXEC);
+            out("  mprotect whole region retry %d -> %d\n", tries + 1, mp);
+        }
+        if (mp != 0) {
+            /* per segment instead: every page RW, then each executable PT_LOAD R+X+W (or R+X) */
+            int bad = 0;
+            for (int i = 0; i < eh->e_phnum; i++) {
+                if (ph[i].p_type != PT_LOAD || !(ph[i].p_flags & 1))
+                    continue;
+                const uint64_t a0 = (ldbase + ph[i].p_vaddr - min_vaddr) & ~UINT64_C(0x3fff);
+                const uint64_t a1 = (ldbase + ph[i].p_vaddr - min_vaddr + ph[i].p_memsz + 0x3fff) & ~UINT64_C(0x3fff);
+                int r = kernel_mprotect(pid, (intptr_t)a0, a1 - a0, PROT_READ | PROT_WRITE | PROT_EXEC);
+                if (r != 0)
+                    r = kernel_mprotect(pid, (intptr_t)a0, a1 - a0, PROT_READ | PROT_EXEC);
+                out("  mprotect code segment %#lx..%#lx -> %d\n", (unsigned long)a0, (unsigned long)a1, r);
+                bad |= r != 0;
+            }
+            if (bad) {
+                out("ABORT: the module's code could not be made executable: not running it\n");
+                goto restore;
+            }
+        }
     }
 
 #if RUN_ENTRY

@@ -396,6 +396,11 @@ static bool submit_wait(VkCommandBuffer cmd, const char *what)
  * build; 1: the zero-copy loop, loop_label.inc + do_frame_zc.inc) and stages the matching loop
  * as /tmp/loop_label.inc. */
 #include "g6_build_config.h"
+/* LSFG can run: its chain was made from the player's Lossless.dll. G6_LSFG_OPTIONAL builds decide at bring-up (no
+ * valid 3.2.2.0 DLL in /data/ps5-lsfg, or its chain could not be made -> the motion-vector generator only, and the
+ * menu's LSFG rows say UNAVAILABLE); the other builds need the DLL and stop without it. */
+static bool g_lsfg_avail = !G6_LSFG_OPTIONAL;
+static char g_lsfg_why[160] = "";
 #include "loop_label.inc"
 
 /* LSFG's optical-flow scale (the motion passes' resolution; the generated frame is always 4K). 40->120 runs
@@ -1745,10 +1750,41 @@ extern "C" __attribute__((visibility("default"))) int module_start(long argc, co
     }
 
     /* 3. the player's Lossless.dll -> SPIR-V shader modules */
-    const std::string path = lsfg::FindLosslessDll(LSFG_FOLDER);
     lsfg::ShaderModules modules;
+#if G6_LSFG_OPTIONAL
+    /* optional: without a DLL, with another version than the payload checks for (3.2.2.0: the same size and FNV-1a as
+     * one/checks.inc), or one whose shaders cannot be read, LSFG is unavailable and the motion-vector generator runs */
+    {
+        const std::string path = lsfg::FindLosslessDll(LSFG_FOLDER);
+        const int fd = path.empty() ? -1 : open(path.c_str(), O_RDONLY);
+        if (fd < 0)
+            snprintf(g_lsfg_why, sizeof(g_lsfg_why), "no Lossless.dll in " LSFG_FOLDER);
+        else
+        {
+            static uint8_t buf[1 << 16];
+            uint64_t h = 0xcbf29ce484222325ull, size = 0;
+            ssize_t n;
+            while ((n = read(fd, buf, sizeof(buf))) > 0)
+            {
+                size += (uint64_t)n;
+                for (ssize_t i = 0; i < n; i++)
+                    h = (h ^ buf[i]) * 0x100000001b3ull;
+            }
+            close(fd);
+            if (size != 7521280ull || h != 0xf472bfac9b8e3813ull)
+                snprintf(g_lsfg_why, sizeof(g_lsfg_why), "Lossless.dll is not Lossless Scaling 3.2.2.0's (%llu bytes)",
+                         (unsigned long long)size);
+            else if (lsfg::LoadShaderModules(path, modules) != lsfg::LosslessStatus::Ok)
+                snprintf(g_lsfg_why, sizeof(g_lsfg_why), "Lossless.dll's shaders could not be read");
+            else
+                g_lsfg_avail = true;
+        }
+    }
+#else
+    const std::string path = lsfg::FindLosslessDll(LSFG_FOLDER);
     if (lsfg::LoadShaderModules(path, modules) != lsfg::LosslessStatus::Ok)
         return 9;
+#endif
     mark(6);
 
     /* 4. the LSFG backend */
@@ -1825,6 +1861,8 @@ extern "C" __attribute__((visibility("default"))) int module_start(long argc, co
 #endif
 
     std::string error;
+    if (g_lsfg_avail)
+    {
     const float g_flow = flow_scale_wanted();
     flog("/data/ps5-worker.txt", "lsfg: optical flow scale %.2f (%s)\n", (double)g_flow,
          g_flow == G6_FLOW_SCALE ? "build default" : "a /data/ps5-fg-flow* override");
@@ -1863,8 +1901,44 @@ extern "C" __attribute__((visibility("default"))) int module_start(long argc, co
             (void)!write(fde, "\n", 1);
             close(fde);
         }
+#if G6_LSFG_OPTIONAL
+        /* LSFG could not start (its memory, most likely): the motion-vector generator alone below */
+        snprintf(g_lsfg_why, sizeof(g_lsfg_why), "LSFG's chain could not be made: %.100s", error.c_str());
+        g_lsfg_avail = false;
+        error.clear();
+#if G6_ZEROCOPY
+        lsfg::g_bind_frames[0] = lsfg::g_bind_frames[1] = VK_NULL_HANDLE;
+        lsfg::g_bind_outputs[0] = lsfg::g_bind_outputs[1] = VK_NULL_HANDLE;
+        zc_wanted = false;
+#endif
+#else
         return 10;
+#endif
     }
+    }
+#if G6_LSFG_OPTIONAL
+    if (!g_lsfg_avail)
+    {
+        /* the motion-vector generator only - the frame ring and the output images, no Lossless Scaling */
+        g_backend = new lsfg::Backend();
+        if (!g_backend->CreateImagesOnly(pd, device, allocator, LSFG_W, LSFG_H, LSFG_FORMAT, error))
+        {
+            int fde = open("/data/ps5-lsfg-err.txt", O_WRONLY | O_CREAT | O_TRUNC, 0777);
+            if (fde >= 0)
+            {
+                (void)!write(fde, error.c_str(), error.size());
+                (void)!write(fde, "\n", 1);
+                close(fde);
+            }
+            return 10;
+        }
+        flog("/data/ps5-worker.txt", "frame images: %s\n", g_backend->Notes().c_str());
+    }
+    flog("/data/ps5-worker.txt", "lsfg: %s%s%s\n",
+         g_lsfg_avail ? "available (Lossless.dll 3.2.2.0): the menu's Generator can pick it"
+                      : "UNAVAILABLE, the motion-vector generator only (",
+         g_lsfg_avail ? "" : g_lsfg_why, g_lsfg_avail ? "" : ")");
+#endif
 #if G6_ZEROCOPY
     /* zero-copy only if both outputs and both (unmapped, bound) frame images took */
     g_zero_copy = zc_wanted && g_backend->TwoTargets() && g_backend->FrameMapped() == nullptr;
@@ -1901,7 +1975,7 @@ extern "C" __attribute__((visibility("default"))) int module_start(long argc, co
     /* label build: ON again, for 3 frames (counts 0-2) - the warm-up, including the ~5 s first
      * generation, has to happen here: once the hook replaces the game's flips, the game waits on
      * every frame the worker has not flipped yet */
-    static const bool k_run_chain_test = true;
+    const bool k_run_chain_test = g_lsfg_avail; /* no chain to test without Lossless Scaling */
     if (k_run_chain_test)
     {
         const char *const CHAIN_LOG = "/data/ps5-chain.txt";

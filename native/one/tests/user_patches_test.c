@@ -268,7 +268,7 @@ static void test_apply(const char *repo_xml) {
     char blur[160];
     snprintf(blur, sizeof(blur), "<Line Type=\"bytes\" Address=\"%#x\" Value=\"ffff\"/>", GP_PATCHES[nb].lines[0].addr);
     char cave[160];
-    snprintf(cave, sizeof(cave), "<Line Type=\"bytes\" Address=\"%#x\" Value=\"cc\"/>", FP_CAVE_VA + GP_BASE + 0x10);
+    snprintf(cave, sizeof(cave), "<Line Type=\"bytes\" Address=\"%#x\" Value=\"cc\"/>", FP_CAVES[0].va + GP_BASE + 0x10);
     /* long lines (v0.5.1): a 200-byte code line plus a jump, and an entry whose 100-byte line fails mid-write */
     char hex200[401], hex100[201];
     for (int i = 0; i < 200; i++)
@@ -345,7 +345,7 @@ static void test_apply(const char *repo_xml) {
     u = find("Good");
     CHECK(u->state == UP_APPLIED && memcmp(g_mem + 0x100000, "\x11\x22\x33\x44", 4) == 0, "Good: state %d", u->state);
     u = find("Cave");
-    CHECK(u->state == UP_SKIPPED && strstr(u->why, "code cave") && g_mem[FP_CAVE_VA + 0x10] == 0, "Cave: %d %s",
+    CHECK(u->state == UP_SKIPPED && strstr(u->why, "code cave") && g_mem[FP_CAVES[0].va + 0x10] == 0, "Cave: %d %s",
           u->state, u->why);
     u = find("Blur clash");
     CHECK(u->state == UP_SKIPPED && strstr(u->why, "built-in"), "Blur clash: %d %s", u->state, u->why);

@@ -30,8 +30,8 @@
 #define AUTHID_DEBUGGER UINT64_C(0x4800000000010003)
 #define VA_REG_STUB 0x8f678e0u
 #define VA_REG_GOT 0xa3eaa28u
-#define VA_CAVE 0x8f6a000u
-#define VA_CAVE_END 0x8f6c000u
+#define VA_CAVE 0x8f6a600u      /* moved: vi-patch uses parts of 0x8f692e0..0x8f6c000 */
+#define VA_CAVE_END 0x8f6b580u /* cave + 0xf80: one-payload's world-wait stubs follow (vi-patch's next block is at 0x8f6b880) */
 #define VA_DATA 0xe7c6000u
 #define VA_EBOOT_END 0xe7c8000u
 #define BUF_BYTES 33423360ULL
@@ -226,6 +226,22 @@ static int wr(pid_t pid, uintptr_t addr, const void *src, size_t n) {
     free(back);
     return ok ? 0 : -1;
 }
+/* A write into the game's code pages: the bytes around [addr, addr + n) are read from the game first and the write is
+ * made from that copy, so a kernel that copies more than n (seen on a PS5 Pro, 13.60: the payload's own data after
+ * the source buffer landed in the cave gap) only writes back the game's own bytes. */
+static int wr_code(pid_t pid, uintptr_t addr, const void *src, size_t n) {
+    const uintptr_t lo = addr & ~(uintptr_t)0xfff, hi = (addr + n + 0xfff) & ~(uintptr_t)0xfff;
+    uint8_t *page = malloc(hi - lo);
+    if (!page)
+        return -1;
+    int r = -1;
+    if (rd(pid, lo, page, hi - lo) == 0) {
+        memcpy(page + (addr - lo), src, n);
+        r = wr(pid, addr, page + (addr - lo), n);
+    }
+    free(page);
+    return r;
+}
 static int set_got(pid_t pid, uintptr_t got, uint64_t value) {
     int stopped = (kill(pid, SIGSTOP) == 0);
     if (stopped)
@@ -388,7 +404,7 @@ static int try_install(pid_t pid, uintptr_t *data_out) {
 #ifdef NO_LATE_ALLOC
     s.late_done = 1; /* control build: hook2 only logs the game's requests, it allocates nothing of ours */
 #endif
-    if (wr(pid, data, &s, sizeof(s)) != 0 || wr(pid, cave, blob, reghook_blob_len) != 0) {
+    if (wr(pid, data, &s, sizeof(s)) != 0 || wr_code(pid, cave, blob, reghook_blob_len) != 0) {
         g_why = "writing the hook into the game failed";
         return 0;
     }

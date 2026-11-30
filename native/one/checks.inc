@@ -53,16 +53,23 @@ int one_verify_game(int pid, uintptr_t base) {
         cum += n;
 #endif
     }
-    int cave_ok = 1, first = -1;
-    for (uint32_t off = 0; off < FP_CAVE_LEN && cave_ok; off += (uint32_t)sizeof(buf)) {
-        if (rd((pid_t)pid, base + FP_CAVE_VA + off, buf, sizeof(buf)) != 0) {
-            cave_ok = 0;
-            break;
+    int cave_ok = 1;
+    for (size_t c = 0; c < sizeof(FP_CAVES) / sizeof(FP_CAVES[0]) && cave_ok; c++) {
+        int first = -1;
+        for (uint32_t off = 0; off < FP_CAVES[c].len && cave_ok; off += (uint32_t)sizeof(buf)) {
+            const uint32_t left = FP_CAVES[c].len - off;
+            const uint32_t n = left < sizeof(buf) ? left : (uint32_t)sizeof(buf);
+            if (rd((pid_t)pid, base + FP_CAVES[c].va + off, buf, n) != 0) {
+                cave_ok = 0;
+                break;
+            }
+            if (first < 0)
+                first = buf[0];
+            for (uint32_t i = 0; i < n && cave_ok; i++)
+                cave_ok = buf[i] == (uint8_t)first;
         }
-        if (first < 0)
-            first = buf[0];
-        for (size_t i = 0; i < sizeof(buf) && cave_ok; i++)
-            cave_ok = buf[i] == (uint8_t)first;
+        if (!cave_ok)
+            out("game check: cave %#x +%#x is in use\n", FP_CAVES[c].va, FP_CAVES[c].len);
     }
     const int fp_ok = h == FP_HASH && mismatch == 0;
     out("game check: code fingerprint %016lx (expected %016lx), %d region(s) differ, code cave %s\n",
@@ -99,8 +106,13 @@ int one_verify_game(int pid, uintptr_t base) {
 static int tester_dll_ok(void) {
     const int fd = open(DLL_PATH, O_RDONLY);
     if (fd < 0) {
+#if ONE_LSFG_OPTIONAL
+        out("Lossless.dll: none in /data/ps5-lsfg - LSFG unavailable, the motion-vector generator runs. For LSFG, copy "
+            "your own (Lossless Scaling 3.2.2.0, from its Steam folder) there over FTP.\n");
+#else
         out("No Lossless.dll in /data/ps5-lsfg. Copy your own (Lossless Scaling 3.2.2.0, from its Steam folder) there "
             "over FTP, then send this again. Nothing done.\n");
+#endif
         return 0;
     }
     static uint8_t buf[1 << 16];
@@ -114,11 +126,12 @@ static int tester_dll_ok(void) {
     close(fd);
     if (size != DLL_SIZE || h != DLL_FNV) {
         out("This Lossless.dll (%lu bytes, id %016lx) is not the version this build was tested with (Lossless Scaling "
-            "3.2.2.0: %lu bytes, id %016lx). Nothing done.\n",
-            (unsigned long)size, (unsigned long)h, (unsigned long)DLL_SIZE, (unsigned long)DLL_FNV);
+            "3.2.2.0: %lu bytes, id %016lx). %s\n",
+            (unsigned long)size, (unsigned long)h, (unsigned long)DLL_SIZE, (unsigned long)DLL_FNV,
+            ONE_LSFG_OPTIONAL ? "LSFG unavailable, the motion-vector generator runs." : "Nothing done.");
         return 0;
     }
-    out("Lossless.dll: Lossless Scaling 3.2.2.0, OK\n");
+    out("Lossless.dll: Lossless Scaling 3.2.2.0, OK%s\n", ONE_LSFG_OPTIONAL ? " - LSFG available in the menu" : "");
     return 1;
 }
 #endif

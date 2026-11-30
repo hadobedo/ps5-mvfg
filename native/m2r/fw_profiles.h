@@ -69,6 +69,17 @@ static const struct fw_profile FW_PROFILES[] = {
      * timeouts or command-build failures. Short session, visual quality unconfirmed: tested stays 0.
      * Base-console builds require SF_POOL_BYTES=0 and the base PS5 GPU-memory game patch. */
     {0x04500000u, "4.50", 0, 0, 4, 12, 0},
+    /* base PS5 on 4.51 with the 4.xx backport (2026-11-29): the second allocator's slot is already resolved
+     * when m2inj arms (it forwards to 0x800209600), so no fallback; 4 buffers of type 12 and no early module region, as
+     * every session there ran. Many full 40 -> 120 motion-vector sessions (SDR and HDR, res_pct 50 and 67), with a
+     * 1280 MiB tile-heap reserve rather than the automatic "GPU memory -1 GiB" (1024 MiB): tested = 0 for now */
+    {0x04510000u, "4.51", 0, 0, 4, 12, 0},
+    /* 8.00: the 4.51 / 11.40 recipe (alloc2 fallback 0 is always safe); ran on one base PS5 (its backport leaves the
+     * PSSR check live), so tested = 0 */
+    {0x08000000u, "8.00", 0, 0, 4, 12, 0},
+    /* 6.02 (2026-11-30, a tester on PR #19, base PS5): the same recipe ran 40 -> 120 with motion vectors (tile heap
+     * 6236 -> 4956 MiB at all 10 sites, 316 imports, pssroff.elf sent first); one report, so tested = 0 as 8.00 */
+    {0x06020000u, "6.02", 0, 0, 4, 12, 0},
 };
 static const struct fw_profile FW_GENERIC = {0, "unknown", 0, 0, 4, 12, 0};
 

@@ -9,6 +9,7 @@ static const struct { uint32_t va, len; } FP_REGIONS[] = {
     {0x62eae60, 0x800}, /* the upscaler's apply (mvview's hook, the world wait) */
 };
 #define FP_HASH 0xf0dbef4206a1328cull
-#define FP_CAVE_VA 0x8f6a000u
-#define FP_CAVE_LEN 0x2000u /* must read as one repeated byte */
+/* two caves, both inside the gaps vi-patch leaves free (it uses parts of 0x8f692e0..0x8f6c000): the
+ * launch hook + one-payload's stub at 0x8f6a600, the SetFlip thread blob at 0x8f6b8d0 */
+static const struct { uint32_t va, len; } FP_CAVES[] = {{0x8f6a600u, 0x1280u}, {0x8f6b8d0u, 0x6d8u}}; /* must read as one repeated byte */
 static const unsigned long long FP_REGION_FNV[] = {0x67e83ac8ec94c69full, 0x98ae345bbab3a60full, 0xa78050bb286d1ca6ull, 0x28d428654a87a242ull, 0xa68698685bec133full, 0x8cebdd6ee94c9d7eull};

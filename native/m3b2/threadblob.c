@@ -137,7 +137,7 @@ __attribute__((section(".text.sf"), used)) uint64_t a_sf(uint64_t a, uint64_t b,
             if (!s->first_probe_done) {
                 s->first_probe_done = 1;
                 s->first_avail_rc = s->avail_rc;
-                s->first_avail_size = sz;
+                s->first_avail_size = s->avail_size;
                 s->first_avail_phys = s->avail_phys;
             }
             /* With the backport shim (the only workable 13.00 environment) the real direct-memory
