@@ -72,8 +72,7 @@ static volatile bool g_fg_hud_mask = true;
 /* a /data/ps5-fg-* switch (a file or folder) */
 static bool fg_flag(const char *path)
 {
-    struct stat st;
-    return stat(path, &st) == 0;
+    return sw_on(path); /* loop_label_inline.inc: the cached switches (no file I/O on the worker) */
 }
 static volatile bool g_fg_hud_rects = true; /* the fixed minimap / compass rectangles too (with the menu's HUD edges) */
 static volatile bool g_fg_hdr_packed = true; /* HDR out: packed 2:10:10:10 on every console; /data/ps5-fg-hdr8bit = 8-bit, for diagnosis - mvfg.comp bytes() */
