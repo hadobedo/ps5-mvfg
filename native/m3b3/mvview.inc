@@ -35,6 +35,8 @@ extern "C" void ps5vk_ps5_set_raw_view(VkImageView view, const uint32_t *words);
 #define MV_SPACING 20  /* frames between captures (half a second at 40 fps) */
 
 typedef uint64_t (*mv_fn6_t)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
+/* inserts the motion/depth snapshot into the game's DCB right after the apply (loop_label_inline.inc) */
+static void mv_apply_snap_insert(bool cut);
 
 /* written by the hook (the game's render thread), read by the worker: a sequence lock (odd while writing) */
 static uint64_t g_mv_orig = 0;
@@ -48,6 +50,7 @@ static uint64_t g_mv_in[22];
  * (+0x48) moved more than the upscaler's threshold (+0xa4) from the last frame's (+0xa0) - 0x62eae60+0x65..0xa9.
  * The same test here, before the call (the apply then overwrites +0xa0), counts the real frames that start a cut. */
 static volatile uint64_t g_mv_cuts = 0, g_mv_cuts_flag = 0, g_mv_cuts_fov = 0;
+static uint64_t g_mv_cuts_seen_apply = 0;
 
 /* the inputs, published for the loader (ps5fg.c reads them from outside the game, where chasing an unknown pointer
  * cannot fault): the free .bss after m4b's probe data (item 44: 0xe7c5500..0xe7c6000, unused since) */
@@ -152,7 +155,14 @@ static uint64_t mv_apply_hook(uint64_t a, uint64_t b, uint64_t c, uint64_t d, ui
         __atomic_thread_fence(__ATOMIC_RELEASE);
         pub->seq = (ps | 1u) + 1u;
     }
-    return ((mv_fn6_t)g_mv_orig)(a, b, c, d, e, f);
+    bool cut_now = false;
+    if (mv_plausible(c))
+        cut_now = g_mv_cuts != g_mv_cuts_seen_apply;
+    g_mv_cuts_seen_apply = g_mv_cuts;
+    const uint64_t r = ((mv_fn6_t)g_mv_orig)(a, b, c, d, e, f);
+    if (mv_plausible(c))
+        mv_apply_snap_insert(cut_now);
+    return r;
 }
 
 /* the latest descriptors, consistent (false: none yet, or one of them missing) */
