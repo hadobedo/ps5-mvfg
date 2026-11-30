@@ -728,6 +728,7 @@ static void inline_counters_append(void)
          (unsigned long long)g_snap_build_fails, (int)g_snap_set, (unsigned long long)g_snap_keymiss,
          (unsigned long long)g_snap_rebuild_waits, (unsigned)g_fg_rw, (unsigned)g_fg_rh,
          (unsigned long long)g_fg_res_changes, (unsigned long long)g_fg_res_bad);
+    mvfg_ts_log();
 #endif
 }
 
@@ -1090,7 +1091,16 @@ static void worker_frame(const label_slot &f, uint64_t seq, bool first)
                          (unsigned long long)seq, n, s.gens);
             }
             else
+            {
                 g_build_fails++;
+#if G6_MVFG
+                if (g_fg_on && g_ts_in_block && !g_ts_dead)
+                {
+                    g_ts_dead = true; /* the driver will not take timestamps in an inline block: timings off */
+                    flog("/data/ps5-worker.txt", "mvfg gpu timings: the driver refused a block with timestamps - timings off\n");
+                }
+#endif
+            }
         }
     }
 
