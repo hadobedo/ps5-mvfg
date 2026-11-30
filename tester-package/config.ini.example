@@ -17,7 +17,28 @@
 
 # --- 40 -> 120 build ---
 # HDR output is not a setting: it is the pixel format the game registers its display buffers with (logged in
-# ps5-worker.txt).
+# ps5-worker.txt). With HDR the motion-vector generator is used whatever mvfg says, unless lsfg_hdr is on.
+# hdr_packed = on             # HDR output packed 2:10:10:10 (every console); off = 8-bit, for diagnosis only
 # hdr = on                  # only if the log warns about an unknown pixel format: on = HDR, off = SDR (overrides it)
+# mvfg = on                   # motion-vector frame generation; off = Lossless Scaling's
+# lsfg_hdr = off              # experimental: Lossless Scaling with 10-bit (HDR) buffers instead of switching to mvfg
 # suspend_points = off        # the driver's suspend point after each step (off is what the 40 -> 120 build was tuned with)
 # gens = -1                   # generated frames per real frame: -1 = from the display (2 at 120 Hz), or 0, 1, 2
+# snapshot_at_upscaler = on   # copy the game's motion vectors right after its upscaler reads them (off: at the flip;
+                            #   the vectors can already be overwritten there, e.g. at res_pct 50)
+# hud_rects = off             # also keep the minimap panel + compass box from the nearer real frame while they are on
+                            #   screen (if the alpha rule misses part of the minimap on your console, or with HDR)
+# hud_always = on             # with hud_rects: the boxes all the time (full minimap rectangle); off = only while the
+                            #   minimap / compass is seen on screen
+# hud_mask = on               # keep the HUD (found from the frame's alpha) from the nearer real frame, not interpolated
+                            #   (SDR only: with HDR output the alpha is the same everywhere; the static rule remains)
+# zero_fallback = on          # shadows / spray / exhaust that move with the car: cross-fade in place, not along the road
+# trails = on                 # fill the area a moving silhouette uncovers with the background's motion (FSR 3 style)
+# blend_fallback = off        # a point visible in neither real frame: off = the nearer real frame, on = a 50/50 blend
+# transition_permille = 120   # camera swings the game does not flag as a cut: above this share of points visible in
+                            #   neither frame (per mille), show real frames briefly. 0 = off
+# crack_close = on            # close one-texel gaps in the moved field (mostly for res_pct 50)
+# wide_splat = on             # a 3x3 footprint per moved texel when the game renders at half resolution or less
+# stale_detect = on           # menus (the game's upscaler stops): show real frames
+# cut_detect = on             # camera cuts the game flags: show the real frame
+# debug_view = off            # colour each pixel by the rule that produced it (for development)

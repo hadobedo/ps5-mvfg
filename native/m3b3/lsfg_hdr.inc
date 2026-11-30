@@ -17,8 +17,8 @@
  * ps5vk does not advertise STORAGE_IMAGE for A2B10G10R10 (ps5vk_image.c): the stores through format 50 rely on the
  * hardware, which one console (a base PS5 at 13.60, the unmodified game) has shown working.
  *
- * OPT-IN: /data/ps5-fg-lsfg-hdr (mvfg.inc g_fg_lsfg_hdr) turns it on; without it HDR selects mvfg as
- * before and this file installs nothing (the /data/ps5-fg-lsfg-rawcheck self-test aside). With it, while no readable
+ * OPT-IN: config lsfg_hdr or /data/ps5-fg-lsfg-hdr (mvfg.inc g_fg_lsfg_hdr) turns it on; without it HDR selects mvfg
+ * as before and this file installs nothing (the /data/ps5-fg-lsfg-rawcheck self-test aside). With it, while no readable
  * registered pixel format is known (g_fg_hdr_known) LSFG's generated frames are not shown, and if the path cannot work
  * here (lsfg-hdr UNAVAILABLE) HDR falls back to mvfg.
  *
@@ -221,7 +221,7 @@ static bool lsfg_hdr_prepare(uint32_t gens, uint32_t target)
     return !pending;
 }
 
-/* 4096 pixels spread over a 4K image, the same ones in the generated and the real frame */
+/* 4096 pixels spread over a 4K image, the same ones in the generated and the real frame (mvfg_detect_hdr's spread) */
 static inline size_t lh_px(uint32_t i)
 {
     return (size_t)(((uint64_t)i * 2654435761ull + 12345ull) % ((uint64_t)LSFG_W * LSFG_H));

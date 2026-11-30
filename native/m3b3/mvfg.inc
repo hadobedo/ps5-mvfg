@@ -11,7 +11,7 @@
  *   pass 1  dilate frame j's motion (nearest depth in 3x3); clear the scatter keys and level 0
  *   pass 2,3 scatter B's texels to t (2x2, nearest depth wins: atomicMax), then their motion
  *   pass 4,5 pyramid down (farthest valid) and up (holes take the parent), per generated frame
- *   pass 7  (HUD rectangles on) is the minimap / compass up? once per block, for both resolves
+ *   pass 7  (HUD boxes on, PR #27) is the minimap / compass up? once per block, for both resolves
  *   pass 6  resolve each generated frame at 4K into LSFG's output image (mvfg.comp has the details).
  * The GPU checks the tags itself: a frame whose snapshot never ran is shown as itself, not guessed. */
 
@@ -22,40 +22,82 @@
 #define FG_OW 3840u
 #define FG_OH 2160u
 #define FG_LEVELS 6 /* 1280x720 .. 40x23 */
-#define FG_PASSES 8
+#define FG_PASSES 9
 
 struct fg_push
 {
     uint32_t seq, ntimes;
     float t0, t1, t;
     uint32_t half_, hud_mask, stale; /* stale: bit 0 = no new motion (a menu), bit 1 = this frame starts a camera cut */
+    uint32_t rw, rh; /* the live render size, from the motion texture's descriptor */
+    float s;         /* FG_OW / rw */
+    uint32_t trans;  /* per mille visible in neither frame that marks a camera transition (0 = off) */
 };
-/* the fixed HUD rectangles (minimap, compass) shown from the nearer real frame while the shader sees that overlay up;
- * /data/ps5-fg-nohudmask turns it off */
+/* transition detection - /data/ps5-fg-transition holds the per mille (0 = off), default 350 */
+static volatile uint32_t g_fg_trans = 120;
+static volatile uint32_t *g_fg_tags_cpu = nullptr;
+/* the snapshot at the game's upscaler (PASS 8; 7 is the HUD check of PR #27). The worker builds one inline block per ring slot for the
+ * current descriptors (double-buffered: rebuilt into the set not in use when the descriptors change); the apply hook
+ * copies the right one into the game's DCB. /data/ps5-fg-nosnapapply = the old snapshot at the flip. */
+#define SNAP_MAX_WORDS 16384u
+struct fg_snap_blk
+{
+    uint32_t n;
+    uint32_t buf[SNAP_MAX_WORDS];
+};
+static fg_snap_blk g_snapblk[2][3];
+static VkCommandBuffer g_snapcmd[2][3] = {};
+static volatile int g_snap_set = -1;
+static uint32_t g_snap_key[16] = {};
+static volatile bool g_snap_on = true, g_snap_user_off = false;
+static volatile uint64_t g_snap_inserted = 0, g_snap_bad = 0, g_snap_rebuilds = 0, g_snap_build_fails = 0, g_snap_samecb = 0;
+static volatile uint64_t g_snap_last_seq = 0;
+extern "C" uint32_t ps5vk_ps5_build_inline(VkCommandBuffer cmd, uint32_t *dst, uint32_t max_words,
+                                            const void *wait_address, uint32_t wait_value, uint32_t *marker,
+                                            uint32_t marker_value);
+static void fg_dispatch(VkCommandBuffer cmd, int pass, VkDescriptorSet set, const struct fg_push &pc, uint32_t w, uint32_t h);
+static void mvfg_snap_rebuild(const uint32_t words[3][8], uint32_t rw, uint32_t rh, float s);
+static uint64_t g_fg_trans_hist[8] = {}, g_fg_trans_blocks = 0;
+static uint32_t g_fg_trans_max = 0;
+static uint64_t g_fg_invalid_blocks = 0, g_fg_invalid_checked = 0;
+static uint32_t g_fg_invalid_max = 0; /* per mille */
+static uint32_t g_fg_rw = 0, g_fg_rh = 0;
+static uint64_t g_fg_res_changes = 0, g_fg_res_bad = 0;
+/* the fixed HUD rectangles (minimap, compass) shown from the nearer real frame; /data/ps5-fg-nohudmask turns it off */
 static volatile bool g_fg_hud_mask = true;
-/* The HUD boxes always on, with the minimap's full rectangle (the default; console test 2026-11-30, Pro 13.00 SDR:
- * #27's check missed the minimap in a moving scene, so it got warped - a doubled panel, a smeared map - and its
- * panel-shaped box cut the rim icons in half). /data/ps5-fg-huddetect (live) turns #27's check on instead. */
-static volatile bool g_fg_hud_always = true;
-/* HDR output: the game's display buffers are 2:10:10:10 words instead of four bytes, and the resolve pass unpacks
- * them itself (mvfg.comp px(); the images stay R8G8B8A8 - the same 32 bits). Which one is not guessed from the
- * picture: it is the pixel format the game registered its display buffers with (mvfg_registered_hdr below). Config
- * hdr = on / off (or /data/ps5-fg-hdr, /data/ps5-fg-sdr) forces it either way. LSFG's passes do not know the layout -
- * lsfg_hdr.inc reads and writes them as 2_10_10_10 for it (below; opt-in: /data/ps5-fg-lsfg-hdr). */
+static volatile bool g_fg_hud_rects = false; /* config hud_rects: the fixed minimap / compass rectangles too */
+static volatile bool g_fg_hdr_packed = true; /* HDR out: packed 2:10:10:10 (base PS5) or 8-bit (PS5 Pro) - mvfg.comp bytes() */
+/* HDR output (after Swordpdf/ps5-mvfg PR #8): the game's display buffers are 2:10:10:10 words instead of four bytes,
+ * and the shaders unpack them (mvfg.comp px()). Which one is not guessed from the picture: it is the pixel format the
+ * game registered its display buffers with, SceVideoOutBufferAttribute2.pixelFormat (+0x20), the value the display itself
+ * reads. The reghook copies the attribute at every RegisterBuffers2 call (reg_shared attr0 = the first call, attr1 = the
+ * latest). 0x80.. = 8 bits per channel (this game in SDR: 0x8000000022000000, R8_G8_B8_A8_SRGB), 0x81.. = 10 bits
+ * (B10_G10_R10_A2_BT2100_PQ 0x8100070400000000 and the like). Any other format (16-bit float) or none recorded: the
+ * real frames only, as the generated ones would be read with the wrong layout.
+ * (Before: a test of the pixels' top bytes. On base 4.51 in SDR, scenes whose alpha was not rounded to 2 bits passed
+ * it as 10-bit, and the 8-bit frames were unpacked as 2:10:10:10 - a yellow acid wash until the game was closed.)
+ * LSFG's passes do not know the layout, so with HDR output only the motion-vector generator gives a correct picture. */
 static volatile bool g_fg_hdr = false;
-/* LSFG with 10-bit buffers (OPT-IN: /data/ps5-fg-lsfg-hdr, live, turns it on): its frame and output views are read
- * and written as 2_10_10_10 (lsfg_hdr.inc), so HDR no longer selects mvfg by itself - the mvfg flag decides, as in
- * SDR. Off (the default), or when that path cannot work here (lsfg_hdr_unavailable), HDR selects mvfg. Tested only
- * on a base PS5 at 13.60 with the unmodified game, 30 -> 60; 40 -> 120 (all 5 raw-view slots) and the Pro are not. */
+static bool g_fg_hdr_known = false; /* the registered format is one the passes read (8-bit or 10-bit) */
+/* config hud_always (live; default on, as main since e7eeef8): with hud_rects, the HUD boxes always on with the
+ * minimap's full rectangle (a Pro 13.00 SDR test: #27's check missed the minimap in a moving scene). hud_always = off
+ * (or /data/ps5-fg-huddetect) uses #27's check instead: the boxes only while the minimap / compass is seen on screen
+ * (it worked on a base PS5 at 4.51). */
+static volatile bool g_fg_hud_always = true;
+/* LSFG with 10-bit buffers (PR #29, OPT-IN: config lsfg_hdr or /data/ps5-fg-lsfg-hdr, live): its frame and output views
+ * are read and written as 2_10_10_10 (lsfg_hdr.inc), so HDR no longer selects mvfg by itself - the mvfg setting decides,
+ * as in SDR. Off (the default), or when that path cannot work here (lsfg_hdr_unavailable), HDR selects mvfg. */
 static volatile bool g_fg_lsfg_hdr = false;
 static bool lsfg_hdr_unavailable(void); /* lsfg_hdr.inc: the 10-bit path cannot work here -> HDR selects mvfg */
-
-/* SceVideoOutBufferAttribute2.pixelFormat (+0x20), the value the display itself reads, as the reghook copied it at
- * RegisterBuffers2 (reg_shared attr0 = the first call, attr1 = the latest). 0x80.. = 8 bits per channel (this game in
- * SDR: 0x8000000022000000, R8_G8_B8_A8_SRGB), 0x81.. = 10 bits (B10_G10_R10_A2_BT2100_PQ 0x8100070400000000 and the
- * like). 1 = 10-bit, 0 = 8-bit, -1 = a format the passes cannot read (16-bit float) or none recorded; *format = the
- * value. (A test of the pixels' top bytes took 8-bit SDR frames for 10-bit on a base PS5 at 4.51 - scenes whose alpha
- * was not rounded to 2 bits - and unpacked them as 2:10:10:10: a flashing yellow picture until the game was closed.) */
+/* Our 4 display buffers keep the pixel format of the registration they were appended to (the reghook passes the
+ * game's attribute of that call). If the game's latest registration has another format while ours were not appended
+ * to it again (a different buffer set), ours are not presented: fg_wanted() is false, the loop pauses and the game's
+ * own flips reach the screen until the formats match again (from 5630b64, here from the registered formats). */
+static int g_fg_reg_fmt = -1;               /* our buffers as registered: 1 = 10-bit, 0 = 8-bit, -1 = not known */
+static uint64_t g_fg_reg_expands = ~0ull;   /* the reghook's expand_count g_fg_reg_fmt belongs to */
+static volatile bool g_fg_fmt_block = false; /* the game's format differs from ours: do not present ours */
+static uint64_t g_fg_fmt_blocks = 0;        /* times it blocked */
+/* 1 = 10-bit, 0 = 8-bit, -1 = a format the passes cannot read, or none recorded; *format = the value */
 static int mvfg_registered_hdr(uint64_t *format)
 {
     const volatile struct reg_shared *reg = (const volatile struct reg_shared *)REG_STRUCT_ADDR;
@@ -74,6 +116,10 @@ static int mvfg_registered_hdr(uint64_t *format)
         return -1;
     }
 }
+/* a point visible in neither real frame takes the frame nearer in time (no 50/50 ghost); /data/ps5-fg-blendfallback = the old blend */
+static volatile bool g_fg_blend_fallback = false;
+/* /data/ps5-fg-nozerofb = no zero-motion fallback (the strict rule), /data/ps5-fg-notrail = no trail vectors */
+static volatile bool g_fg_nozero = false, g_fg_notrail = false, g_fg_debugview = false, g_fg_nocrack = false, g_fg_nowide = false;
 /* menus (HANDOFF item 53): the game does not call its upscaler there, so the motion stays the last world frame's.
  * FG_STALE_RUN blocks in a row without a new apply call -> the snapshot is tagged STALE and the generated frames are the
  * nearer real frame. Two, not one: a single block without a call may be timing (the call landing a block late).
@@ -90,26 +136,13 @@ static uint64_t g_fg_cuts_seen = 0, g_fg_cut_blocks = 0;
 
 static bool g_fg_ready = false;
 static volatile bool g_fg_on = false;
-static volatile bool g_fg_copy = false;    /* copy the real frame into our display buffers (generation off) */
-static volatile bool g_fg_hdr_known = false; /* a readable registered format is known (or the config forces it) */
-/* Our 4 display buffers keep the pixel format of the registration they were appended to (the reghook passes the
- * game's attribute of that call). The game can switch HDR in its own settings without registering again (owner,
- * 2026-11-30: HDR -> SDR in-game, the detector voted 8-bit, our buffers still showed as 10-bit - a broken picture
- * until a restart). So the format ours were registered with is learned from the settled detector after each combined
- * registration, and while the game's buffers are in the other format ours are not presented: fg_wanted() is false,
- * the loop pauses and the game's own flips reach the screen. Back to the registered format, or a new combined
- * registration in the new one, and it re-arms. */
-static int g_fg_reg_fmt = -1;               /* our buffers as registered: 1 = 10-bit, 0 = 8-bit, -1 = not known yet */
-static uint64_t g_fg_reg_expands = ~0ull;   /* the reghook's expand_count g_fg_reg_fmt belongs to */
-static volatile bool g_fg_fmt_block = false; /* the game's format differs from ours: do not present ours */
-static uint64_t g_fg_fmt_blocks = 0;        /* times it blocked */
 static uint64_t g_fg_last_seq = ~0ull; /* the last block that recorded a snapshot (seq) */
 static uint64_t g_fg_blocks = 0, g_fg_gen_blocks = 0, g_fg_switches = 0;
 static VkPipeline g_fg_pipe[FG_PASSES] = {};
 static VkPipelineLayout g_fg_playout[FG_PASSES] = {};
 static VkDescriptorSetLayout g_fg_dsl[FG_PASSES] = {};
 static VkDescriptorPool g_fg_pool = VK_NULL_HANDLE;
-static VkDescriptorSet g_fg_set_snap, g_fg_set_prep, g_fg_set_scatter, g_fg_set_scatter2;
+static VkDescriptorSet g_fg_set_snap, g_fg_set_prep, g_fg_set_scatter[3], g_fg_set_scatter2[3]; /* scatter: [frame count % 3] */
 static VkDescriptorSet g_fg_set_down[2][FG_LEVELS], g_fg_set_up[2][FG_LEVELS];
 static VkDescriptorSet g_fg_set_resolve[3][2][2]; /* [frame count % 3][generation][output set] */
 static VkImageView g_fg_dil = VK_NULL_HANDLE;
@@ -251,13 +284,13 @@ static void mvfg_init(VkDevice device, VmaAllocator allocator)
     }
     const VkDescriptorType SI = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, SB = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
                            ST = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, CS = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-    const VkDescriptorType t0[] = {SI, SI, SB, SB}, t1[] = {SB, ST, SB, ST, ST}, t2[] = {ST, SB}, t3[] = {ST, SB, ST, ST},
-                           t4[] = {ST, ST}, t6[] = {CS, CS, ST, SB, SB, SB, ST};
+    const VkDescriptorType t0[] = {SI, SI, SB, SB}, t1[] = {SB, ST, SB, ST, ST, SB}, t2[] = {ST, SB, CS, CS}, t3[] = {ST, SB, ST, ST, CS, CS},
+                           t4[] = {ST, ST}, t6[] = {CS, CS, ST, SB, SB, SB, ST, ST};
     const uint64_t c0 = tsc();
-    const bool ok = fg_pass(device, 0, t0, 4) && fg_pass(device, 1, t1, 5) && fg_pass(device, 2, t2, 2) &&
-                    fg_pass(device, 3, t3, 4) && fg_pass(device, 4, t4, 2) && fg_pass(device, 5, t4, 2) &&
-                    fg_pass(device, 6, t6, 7) && fg_pass(device, 7, t6, 7);
-    flog(L, "mvfg: 8 pipelines -> %s (%llu ms)\n", ok ? "ok" : "FAILED", (unsigned long long)(TSC_NS(c0, tsc()) / 1000000ull));
+    const bool ok = fg_pass(device, 0, t0, 4) && fg_pass(device, 1, t1, 6) && fg_pass(device, 2, t2, 4) &&
+                    fg_pass(device, 3, t3, 6) && fg_pass(device, 4, t4, 2) && fg_pass(device, 5, t4, 2) &&
+                    fg_pass(device, 6, t6, 8) && fg_pass(device, 7, t6, 8) && fg_pass(device, 8, t0, 4);
+    flog(L, "mvfg: 9 pipelines -> %s (%llu ms)\n", ok ? "ok" : "FAILED", (unsigned long long)(TSC_NS(c0, tsc()) / 1000000ull));
     if (!ok)
         return;
 
@@ -266,7 +299,7 @@ static void mvfg_init(VkDevice device, VmaAllocator allocator)
     void *tags_mapped = nullptr;
     g_fg_snap = fg_buffer(allocator, rn * 8u * 3u, false, nullptr);
     g_fg_keys = fg_buffer(allocator, rn * 4u * 2u, false, nullptr);
-    g_fg_tags = fg_buffer(allocator, 64, true, &tags_mapped);
+    g_fg_tags = fg_buffer(allocator, 128, true, &tags_mapped);
     g_fg_dil = fg_image(device, allocator, FG_RW, FG_RH);
     bool res = g_fg_snap && g_fg_keys && g_fg_tags && tags_mapped && g_fg_dil;
     for (int l = 0; l <= FG_LEVELS; l++)
@@ -281,8 +314,9 @@ static void mvfg_init(VkDevice device, VmaAllocator allocator)
     }
     if (tags_mapped)
     {
-        memset(tags_mapped, 0xff, 64); /* no frame has a snapshot yet */
-        ps5vk_flush_cpu_cache(tags_mapped, 64);
+        memset(tags_mapped, 0xff, 128); /* no frame has a snapshot yet */
+        ps5vk_flush_cpu_cache(tags_mapped, 128);
+        g_fg_tags_cpu = (volatile uint32_t *)tags_mapped;
     }
     VkSamplerCreateInfo sci = {VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
     sci.magFilter = VK_FILTER_LINEAR;
@@ -298,7 +332,7 @@ static void mvfg_init(VkDevice device, VmaAllocator allocator)
 
     /* descriptor sets */
     {
-        VkDescriptorPoolSize ps[4] = {{SI, 4}, {SB, 64}, {ST, 128}, {CS, 32}};
+        VkDescriptorPoolSize ps[4] = {{SI, 4}, {SB, 96}, {ST, 192}, {CS, 64}};
         VkDescriptorPoolCreateInfo ci = {VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
         ci.maxSets = 64;
         ci.poolSizeCount = 4;
@@ -325,7 +359,7 @@ static void mvfg_init(VkDevice device, VmaAllocator allocator)
     w.image(SI, g_mv_views[0]); /* the game's motion (raw words installed per block) */
     w.image(SI, g_mv_views[1]); /* the game's depth */
     w.buffer(g_fg_snap, snap_bytes);
-    w.buffer(g_fg_tags, 64);
+    w.buffer(g_fg_tags, 128);
     w.commit(device);
     g_fg_set_prep = alloc_set(1);
     w.begin(g_fg_set_prep);
@@ -334,20 +368,38 @@ static void mvfg_init(VkDevice device, VmaAllocator allocator)
     w.buffer(g_fg_keys, keys_bytes);
     w.image(ST, g_fg_lvl[0][0]);
     w.image(ST, g_fg_lvl[1][0]);
+    w.buffer(g_fg_tags, 128);
     w.commit(device);
-    g_fg_set_scatter = alloc_set(2);
-    w.begin(g_fg_set_scatter);
-    w.image(ST, g_fg_dil);
-    w.buffer(g_fg_keys, keys_bytes);
-    w.commit(device);
-    g_fg_set_scatter2 = alloc_set(3);
-    w.begin(g_fg_set_scatter2);
-    w.image(ST, g_fg_dil);
-    w.buffer(g_fg_keys, keys_bytes);
-    w.image(ST, g_fg_lvl[0][0]);
-    w.image(ST, g_fg_lvl[1][0]);
-    w.commit(device);
-    sets = g_fg_set_snap && g_fg_set_prep && g_fg_set_scatter && g_fg_set_scatter2;
+    sets = g_fg_set_snap && g_fg_set_prep;
+    for (int r = 0; r < 3; r++)
+    {
+        /* both real frames too (FSR 3's colour-consistency priority: does the texel's colour in B match A's at the
+         * other end of its vector) */
+        const VkImageView a = g_backend->FrameView((uint64_t)((r + 2) % 3)); /* frame count - 1 */
+        const VkImageView b = g_backend->FrameView((uint64_t)r);             /* frame count */
+        if (!a || !b)
+        {
+            sets = false;
+            continue;
+        }
+        g_fg_set_scatter[r] = alloc_set(2);
+        w.begin(g_fg_set_scatter[r]);
+        w.image(ST, g_fg_dil);
+        w.buffer(g_fg_keys, keys_bytes);
+        w.image(CS, a, g_fg_sampler);
+        w.image(CS, b, g_fg_sampler);
+        w.commit(device);
+        g_fg_set_scatter2[r] = alloc_set(3);
+        w.begin(g_fg_set_scatter2[r]);
+        w.image(ST, g_fg_dil);
+        w.buffer(g_fg_keys, keys_bytes);
+        w.image(ST, g_fg_lvl[0][0]);
+        w.image(ST, g_fg_lvl[1][0]);
+        w.image(CS, a, g_fg_sampler);
+        w.image(CS, b, g_fg_sampler);
+        w.commit(device);
+        sets = sets && g_fg_set_scatter[r] && g_fg_set_scatter2[r];
+    }
     for (int h = 0; h < 2; h++)
         for (int l = 0; l < FG_LEVELS; l++)
         {
@@ -382,8 +434,9 @@ static void mvfg_init(VkDevice device, VmaAllocator allocator)
                 w.image(ST, g_fg_lvl[g][0]);
                 w.buffer(g_fg_keys, keys_bytes);
                 w.buffer(g_fg_snap, snap_bytes);
-                w.buffer(g_fg_tags, 64);
+                w.buffer(g_fg_tags, 128);
                 w.image(ST, out);
+                w.image(ST, g_fg_dil);
                 w.commit(device);
                 sets = sets && g_fg_set_resolve[r][g][target];
             }
@@ -446,20 +499,92 @@ static void mvfg_check_reg_format(int registered, bool forced)
 static void mvfg_poll(void)
 {
     struct stat st;
-    const bool mask = stat("/data/ps5-fg-nohudmask", &st) != 0;
+    const bool mask = !(!fgcfg_bool("hud_mask", !fgcfg_legacy("/data/ps5-fg-nohudmask")));
     if (mask != g_fg_hud_mask)
     {
         g_fg_hud_mask = mask;
-        flog("/data/ps5-worker.txt", "live: mvfg HUD rectangles (minimap, compass) %s\n",
-             mask ? "shown from the nearer real frame while up" : "interpolated like the rest");
+        flog("/data/ps5-worker.txt", "live: mvfg HUD from the alpha channel %s\n",
+             mask ? "shown from the nearer real frame" : "interpolated like the rest");
     }
-    const bool always = stat("/data/ps5-fg-huddetect", &st) != 0;
-    if (always != g_fg_hud_always)
     {
-        g_fg_hud_always = always;
-        flog("/data/ps5-worker.txt", "live: mvfg HUD boxes %s\n",
-             always ? "always on, the minimap's full rectangle (the default)"
-                    : "only while the minimap / compass is seen on screen (/data/ps5-fg-huddetect)");
+        /* hdr_packed: packed 2:10:10:10 on every console by default (what every released 120 build did, verified in HDR on
+         * a PS5 Pro 13.00 and a base PS5 4.51); off = 8-bit for the driver to convert, for diagnosis only */
+        const int force = fgcfg_int("hdr_packed", -1);
+        const bool packed = force != 0;
+        if (packed != g_fg_hdr_packed)
+        {
+            g_fg_hdr_packed = packed;
+            flog("/data/ps5-worker.txt", "live: mvfg HDR output %s (%s)\n",
+                 packed ? "packed 2:10:10:10" : "8-bit, the driver converts on present",
+                 force >= 0 ? "config hdr_packed" : "default");
+        }
+    }
+    const bool rects = fgcfg_bool("hud_rects", 0);
+    if (rects != g_fg_hud_rects)
+    {
+        g_fg_hud_rects = rects;
+        flog("/data/ps5-worker.txt", "live: mvfg fixed minimap / compass rectangles %s\n", rects ? "on" : "off");
+    }
+    {
+        const bool dv = (fgcfg_bool("debug_view", fgcfg_legacy("/data/ps5-fg-debugview")));
+        const bool nc = !fgcfg_bool("crack_close", 1), nw = !fgcfg_bool("wide_splat", 1);
+        if (nc != g_fg_nocrack || nw != g_fg_nowide)
+        {
+            g_fg_nocrack = nc;
+            g_fg_nowide = nw;
+            flog("/data/ps5-worker.txt", "live: mvfg crack closing %s, wide splat at 2x %s\n",
+                 nc ? "OFF" : "on", nw ? "OFF" : "on");
+        }
+        if (dv != g_fg_debugview)
+        {
+            g_fg_debugview = dv;
+            flog("/data/ps5-worker.txt", "live: mvfg debug view %s\n", dv ? "ON" : "off");
+        }
+        const bool nz = (!fgcfg_bool("zero_fallback", !fgcfg_legacy("/data/ps5-fg-nozerofb"))), nt = (!fgcfg_bool("trails", !fgcfg_legacy("/data/ps5-fg-notrail")));
+        if (nz != g_fg_nozero || nt != g_fg_notrail)
+        {
+            g_fg_nozero = nz;
+            g_fg_notrail = nt;
+            flog("/data/ps5-worker.txt", "live: mvfg zero-motion fallback %s, trail vectors %s\n", nz ? "OFF" : "on", nt ? "OFF" : "on");
+        }
+    }
+    {
+        const bool off = (!fgcfg_bool("snapshot_at_upscaler", !fgcfg_legacy("/data/ps5-fg-nosnapapply")));
+        if (off != g_snap_user_off)
+        {
+            g_snap_user_off = off;
+            flog("/data/ps5-worker.txt", "live: mvfg snapshot %s\n", off ? "at the flip (old)" : "at the game's upscaler");
+        }
+    }
+    const bool blendfb = (fgcfg_bool("blend_fallback", fgcfg_legacy("/data/ps5-fg-blendfallback")));
+    if (blendfb != g_fg_blend_fallback)
+    {
+        g_fg_blend_fallback = blendfb;
+        flog("/data/ps5-worker.txt", "live: mvfg points visible in neither frame -> %s\n",
+             blendfb ? "a 50/50 blend (old)" : "the nearer real frame");
+    }
+    {
+        int tri = fgcfg_int("transition_permille", fgcfg_legacy_int("/data/ps5-fg-transition", 120));
+        const uint32_t tr = tri < 0 ? 0u : (tri > 1000 ? 1000u : (uint32_t)tri);
+        if (tr != g_fg_trans)
+        {
+            g_fg_trans = tr;
+            flog("/data/ps5-worker.txt", "live: mvfg transition threshold %u per mille%s\n", tr, tr ? "" : " (off)");
+        }
+    }
+    const bool stale_on = !(!fgcfg_bool("stale_detect", !fgcfg_legacy("/data/ps5-fg-nostale")));
+    if (stale_on != g_fg_stale_on)
+    {
+        g_fg_stale_on = stale_on;
+        flog("/data/ps5-worker.txt", "live: mvfg without new motion (menus) %s\n",
+             stale_on ? "shows the nearer real frame" : "warps with the old motion");
+    }
+    const bool cut_on = !(!fgcfg_bool("cut_detect", !fgcfg_legacy("/data/ps5-fg-nocut")));
+    if (cut_on != g_fg_cut_on)
+    {
+        g_fg_cut_on = cut_on;
+        flog("/data/ps5-worker.txt", "live: mvfg camera cuts %s\n",
+             cut_on ? "show the nearer real frame" : "are interpolated like the rest");
     }
     {
         /* the registered pixel format, every poll: a later registration (HDR switched on or off) is followed at once */
@@ -471,13 +596,13 @@ static void mvfg_poll(void)
             logged_fmt = fmt;
             flog("/data/ps5-worker.txt", "live: the game's display buffers are pixel format %#llx: %s\n",
                  (unsigned long long)fmt,
-                 registered == 1   ? "10-bit (HDR output), unpacked in the resolve pass"
+                 registered == 1   ? "10-bit (HDR output), unpacked in the shaders"
                  : registered == 0 ? "8-bit (SDR output)"
                  : fmt             ? "not one the passes read, real frames only"
                                    : "none recorded yet, real frames only");
         }
         /* the manual override for a format we have not seen (e.g. one never logged on a PS5 Pro): config hdr = on / off,
-         * or /data/ps5-fg-hdr / ps5-fg-sdr. Never a guess from the picture. */
+         * or the old /data/ps5-fg-hdr / ps5-fg-sdr. Never a guess from the picture. */
         const int forced = fgcfg_int("hdr", fgcfg_legacy("/data/ps5-fg-hdr") ? 1 : (fgcfg_legacy("/data/ps5-fg-sdr") ? 0 : -1));
         static int logged_forced = -2;
         if (forced != logged_forced)
@@ -491,49 +616,42 @@ static void mvfg_poll(void)
                      "If the picture is SDR set hdr = off in /data/ps5-mvfg/config.ini, if HDR hdr = on (and please report the "
                      "format)\n", (unsigned long long)fmt);
         }
-        const bool force = forced == 0 || forced == 1;
-        g_fg_hdr_known = force || registered >= 0;
-        if (force)
+        if (forced == 0 || forced == 1)
+        {
+            g_fg_hdr_known = true;
             g_fg_hdr = forced == 1;
-        else if (registered >= 0)
-            g_fg_hdr = registered == 1;
-        mvfg_check_reg_format(registered, force);
+        }
+        else
+        {
+            g_fg_hdr_known = registered >= 0;
+            if (registered >= 0)
+                g_fg_hdr = registered == 1;
+        }
+        mvfg_check_reg_format(registered, forced == 0 || forced == 1);
     }
-    const bool stale_on = stat("/data/ps5-fg-nostale", &st) != 0;
-    if (stale_on != g_fg_stale_on)
     {
-        g_fg_stale_on = stale_on;
-        flog("/data/ps5-worker.txt", "live: mvfg without new motion (menus) %s\n",
-             stale_on ? "shows the nearer real frame" : "warps with the old motion");
-    }
-    const bool cut_on = stat("/data/ps5-fg-nocut", &st) != 0;
-    if (cut_on != g_fg_cut_on)
-    {
-        g_fg_cut_on = cut_on;
-        flog("/data/ps5-worker.txt", "live: mvfg camera cuts %s\n",
-             cut_on ? "show the nearer real frame" : "are interpolated like the rest");
-    }
-    /* 10-bit (HDR) display buffers: the input images hold packed 2:10:10:10 words, so the resolve unpacks them and
-     * packs its output back the same way (mvfg.comp bytes(); nothing converts our buffers on present). LSFG's chain
-     * blends the packed words as four bytes, so HDR selects mvfg by itself - unless the opt-in /data/ps5-fg-lsfg-hdr
-     * (lsfg_hdr.inc: LSFG's views read/written as 2_10_10_10) is set and that path works here.
-     * Until the detector has voted, our display buffers get the real frame copied through instead of a guess. */
-    const bool mvfg_flag = stat("/data/ps5-fg-mvfg", &st) == 0;
-    const bool lsfg_hdr = stat("/data/ps5-fg-lsfg-hdr", &st) == 0; /* opt-in */
-    if (lsfg_hdr != g_fg_lsfg_hdr)
-    {
-        g_fg_lsfg_hdr = lsfg_hdr;
-        flog("/data/ps5-worker.txt", "live: LSFG with 10-bit buffers %s\n",
-             lsfg_hdr ? "on (/data/ps5-fg-lsfg-hdr: its views read/written as 2_10_10_10, lsfg_hdr.inc)"
-                      : "off (HDR selects mvfg by itself)");
+        const bool always = fgcfg_bool("hud_always", !fgcfg_legacy("/data/ps5-fg-huddetect"));
+        if (always != g_fg_hud_always)
+        {
+            g_fg_hud_always = always;
+            flog("/data/ps5-worker.txt", "live: mvfg HUD boxes %s\n",
+                 always ? "always on, the minimap's full rectangle (hud_always, the default)"
+                        : "only while the minimap / compass is seen on screen (hud_always = off)");
+        }
+        const bool lsfg_hdr = fgcfg_bool("lsfg_hdr", fgcfg_legacy("/data/ps5-fg-lsfg-hdr")); /* opt-in */
+        if (lsfg_hdr != g_fg_lsfg_hdr)
+        {
+            g_fg_lsfg_hdr = lsfg_hdr;
+            flog("/data/ps5-worker.txt", "live: LSFG with 10-bit buffers %s\n",
+                 lsfg_hdr ? "on (lsfg_hdr: its views read/written as 2_10_10_10, lsfg_hdr.inc)" : "off (HDR selects mvfg by itself)");
+        }
     }
 #if G6_NO_LSFG
-    (void)mvfg_flag;
     const bool want = g_fg_ready; /* this build has no Lossless Scaling: the motion-vector generator always */
 #else
-    const bool want = g_fg_ready && (mvfg_flag || (g_fg_hdr && (!g_fg_lsfg_hdr || lsfg_hdr_unavailable())));
+    const bool want = g_fg_ready && (fgcfg_bool("mvfg", fgcfg_legacy("/data/ps5-fg-mvfg")) ||
+                                     (g_fg_hdr && (!g_fg_lsfg_hdr || lsfg_hdr_unavailable())));
 #endif
-    g_fg_copy = !g_fg_hdr_known; /* no readable format yet: the real frame through, never a guess */
     if (want == g_fg_on)
         return;
     g_fg_on = want;
@@ -553,27 +671,65 @@ static void fg_dispatch(VkCommandBuffer cmd, int pass, VkDescriptorSet set, cons
     vkCmdDispatch(cmd, (w + 7u) / 8u, (h + 7u) / 8u, 1);
 }
 
+static void mvfg_snap_rebuild(const uint32_t words[3][8], uint32_t rw, uint32_t rh, float s)
+{
+    const int set = g_snap_set < 0 ? 0 : 1 - g_snap_set;
+    if (!g_snapcmd[set][0])
+    {
+        VkCommandBufferAllocateInfo ai = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+        ai.commandPool = g_pool;
+        ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+        ai.commandBufferCount = 3;
+        if (!g_pool || vkAllocateCommandBuffers(g_vkdevice, &ai, g_snapcmd[set]) != VK_SUCCESS)
+        {
+            g_snap_on = false;
+            flog("/data/ps5-worker.txt", "mvfg: snapshot-at-upscaler command buffers FAILED - snapshot at the flip\n");
+            return;
+        }
+    }
+    for (uint32_t slot = 0; slot < 3; slot++)
+    {
+        VkCommandBuffer c = g_snapcmd[set][slot];
+        VkCommandBufferBeginInfo bi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+        if (vkResetCommandBuffer(c, 0) != VK_SUCCESS || vkBeginCommandBuffer(c, &bi) != VK_SUCCESS)
+        {
+            g_snap_build_fails++;
+            return;
+        }
+        fg_push pc = {};
+        pc.half_ = slot;
+        pc.rw = rw;
+        pc.rh = rh;
+        pc.s = s;
+        fg_dispatch(c, 8, g_fg_set_snap, pc, FG_RW, FG_RH);
+        if (vkEndCommandBuffer(c) != VK_SUCCESS)
+        {
+            g_snap_build_fails++;
+            return;
+        }
+        const uint32_t n = ps5vk_ps5_build_inline(c, g_snapblk[set][slot].buf, SNAP_MAX_WORDS, nullptr, 0,
+                                                   (uint32_t *)(g_fg_tags_cpu + 15), 1u);
+        if (n == 0)
+        {
+            g_snap_build_fails++;
+            g_snap_on = false;
+            flog("/data/ps5-worker.txt", "mvfg: snapshot-at-upscaler block did not build - snapshot at the flip\n");
+            return;
+        }
+        g_snapblk[set][slot].n = n;
+    }
+    memcpy(g_snap_key, words[0], 32);
+    memcpy(g_snap_key + 8, words[1], 32);
+    __atomic_store_n(&g_snap_set, set, __ATOMIC_RELEASE);
+    g_snap_rebuilds++;
+    flog("/data/ps5-worker.txt", "mvfg: snapshot-at-upscaler blocks %s (set %d, %u words, render %ux%u)\n",
+         g_snap_rebuilds == 1 ? "built" : "rebuilt", set, g_snapblk[set][0].n, rw, rh);
+}
+
 /* the worker, in place of LSFG's Record: true when this block writes `gens` generated frames into output set target */
 static bool mvfg_record(VkCommandBuffer cmd, uint64_t seq, uint32_t gens, uint32_t target)
 {
     const uint64_t count = g_backend->Advance();
-    if (g_fg_copy)
-    {
-        /* generation blocked (10-bit buffers without the opt-in, or the detector has not voted yet): our display
-         * buffers are still presented, so write the real frame through instead of leaving them stale */
-        fg_push pc = {};
-        pc.seq = (uint32_t)seq;
-        pc.ntimes = gens;
-        pc.hud_mask = 8u; /* bit 3: copy the real frame */
-        for (uint32_t g = 0; g < gens; g++)
-        {
-            pc.t = 0.5f;
-            pc.half_ = g;
-            fg_dispatch(cmd, 6, g_fg_set_resolve[count % 3][g][target & 1], pc, FG_OW, FG_OH);
-        }
-        g_fg_gen_blocks++;
-        return true;
-    }
     uint32_t words[3][8];
     uint64_t in[22];
     if (!mv_snapshot(words, in))
@@ -590,9 +746,8 @@ static bool mvfg_record(VkCommandBuffer cmd, uint64_t seq, uint32_t gens, uint32
     pc.ntimes = gens;
     pc.t0 = gens == 2 ? 1.0f / 3.0f : 0.5f;
     pc.t1 = 2.0f / 3.0f;
-    /* bit 1 = the display buffers are 10-bit (HDR): the input images hold packed 2:10:10:10 words */
-    /* bit 4 = the HUD boxes always on (default; off with /data/ps5-fg-huddetect): pass 7's check is skipped */
-    pc.hud_mask = (g_fg_hud_mask ? 1u : 0u) | (g_fg_hdr ? 2u : 0u) | (g_fg_hud_always ? 16u : 0u);
+    pc.hud_mask = (g_fg_hud_mask ? 1u : 0u) | (g_fg_blend_fallback ? 2u : 0u) | (g_fg_nozero ? 4u : 0u) | (g_fg_notrail ? 8u : 0u) | (g_fg_debugview ? 16u : 0u) | (g_fg_nocrack ? 32u : 0u) | (g_fg_nowide ? 64u : 0u) | (g_fg_hdr ? 512u : 0u) |
+                  (g_fg_hud_rects ? 1024u : 0u) | (g_fg_hdr_packed ? 4096u : 0u) | (g_fg_hud_always ? 8192u : 0u);
     /* did the game run its upscaler (new motion) since the last block? */
     const uint64_t calls = g_mv_calls;
     const uint64_t new_calls = calls - g_fg_calls_seen;
@@ -606,15 +761,84 @@ static bool mvfg_record(VkCommandBuffer cmd, uint64_t seq, uint32_t gens, uint32
     g_fg_cuts_seen = cuts;
     g_fg_cut_blocks += cut;
     pc.stale = (stale ? 1u : 0u) | (cut ? 2u : 0u);
+    /* the render size from the motion texture's own image descriptor (GFX10: width-1 = dword1[31:30] | dword2[11:0] << 2,
+     * height-1 = dword2[27:14]); res_pct 67 -> 2560x1440, 50 -> 1920x1080 */
+    {
+        const uint32_t w = ((words[0][1] >> 30) | ((words[0][2] & 0xfffu) << 2)) + 1u;
+        const uint32_t h = ((words[0][2] >> 14) & 0x3fffu) + 1u;
+        if (w >= 640u && w <= FG_RW && h >= 360u && h <= FG_RH)
+        {
+            if (w != g_fg_rw || h != g_fg_rh)
+            {
+                g_fg_res_changes++;
+                flog("/data/ps5-worker.txt", "mvfg: render size %ux%u (scale %.3f to 4K)\n", w, h, (double)FG_OW / (double)w);
+            }
+            g_fg_rw = w;
+            g_fg_rh = h;
+        }
+        else
+        {
+            if (g_fg_res_bad++ == 0)
+                flog("/data/ps5-worker.txt", "mvfg: render size from the descriptor %ux%u out of range - keeping %ux%u\n", w, h,
+                     g_fg_rw ? g_fg_rw : FG_RW, g_fg_rh ? g_fg_rh : FG_RH);
+            if (!g_fg_rw)
+            {
+                g_fg_rw = FG_RW;
+                g_fg_rh = FG_RH;
+            }
+        }
+        pc.rw = g_fg_rw;
+        pc.rh = g_fg_rh;
+        pc.s = (float)FG_OW / (float)g_fg_rw;
+    }
+    pc.trans = g_fg_trans;
+    /* the snapshot at the upscaler: (re)build its blocks when the descriptors change, and leave pass 0 the counters */
+    if (g_snap_on && !g_snap_user_off && g_fg_tags_cpu)
+    {
+        if (g_snap_set < 0 || memcmp(g_snap_key, words[0], 32) != 0 || memcmp(g_snap_key + 8, words[1], 32) != 0)
+            mvfg_snap_rebuild(words, pc.rw, pc.rh, pc.s);
+        if (g_snap_set >= 0 && g_snap_inserted > 0 && seq - g_snap_last_seq < 8)
+            pc.stale |= 4u;
+    }
+    /* the counters of an earlier block (the GPU runs blocks later, inline): their per mille, for the log */
+    if (g_fg_tags_cpu)
+    {
+        ps5vk_flush_cpu_cache((const void *)(g_fg_tags_cpu + 8), 16);
+        const uint32_t par = (uint32_t)((seq - 1) & 1u);
+        ps5vk_flush_cpu_cache((const void *)(g_fg_tags_cpu + 16), 16);
+        const uint32_t ib = g_fg_tags_cpu[16 + par], in_ = g_fg_tags_cpu[18 + par];
+        if (in_ != 0 && in_ != 0xffffffffu && ib <= in_)
+        {
+            const uint32_t pmi = (uint32_t)((uint64_t)ib * 1000u / in_);
+            g_fg_invalid_checked++;
+            g_fg_invalid_blocks += pmi > 10;
+            if (pmi > g_fg_invalid_max)
+                g_fg_invalid_max = pmi;
+        }
+        const uint32_t b = g_fg_tags_cpu[8 + par], n = g_fg_tags_cpu[10 + par];
+        if (n != 0 && n != 0xffffffffu && b <= n)
+        {
+            const uint32_t pm = (uint32_t)((uint64_t)b * 1000u / n);
+            static const uint32_t edges[7] = {10, 20, 50, 100, 200, 350, 500};
+            int k = 0;
+            while (k < 7 && pm >= edges[k])
+                k++;
+            g_fg_trans_hist[k]++;
+            g_fg_trans_blocks += (g_fg_trans != 0 && pm > g_fg_trans);
+            if (pm > g_fg_trans_max)
+                g_fg_trans_max = pm;
+        }
+    }
     fg_dispatch(cmd, 0, g_fg_set_snap, pc, FG_RW, FG_RH); /* frame seq+1's motion + depth into its slot */
-    const bool can = g_fg_last_seq == seq - 1 && count >= 1;
+    /* no readable registered format: the real frames only (generated ones would be read with the wrong pixel layout) */
+    const bool can = g_fg_last_seq == seq - 1 && count >= 1 && g_fg_hdr_known;
     g_fg_last_seq = seq;
     g_fg_blocks++;
     if (!can)
         return false;
     fg_dispatch(cmd, 1, g_fg_set_prep, pc, FG_RW, FG_RH);
-    fg_dispatch(cmd, 2, g_fg_set_scatter, pc, FG_RW, FG_RH);
-    fg_dispatch(cmd, 3, g_fg_set_scatter2, pc, FG_RW, FG_RH);
+    fg_dispatch(cmd, 2, g_fg_set_scatter[count % 3], pc, FG_RW, FG_RH);
+    fg_dispatch(cmd, 3, g_fg_set_scatter2[count % 3], pc, FG_RW, FG_RH);
     for (uint32_t h = 0; h < gens; h++)
     {
         for (int l = 0; l < FG_LEVELS; l++)
@@ -622,8 +846,9 @@ static bool mvfg_record(VkCommandBuffer cmd, uint64_t seq, uint32_t gens, uint32
         for (int l = FG_LEVELS - 1; l >= 0; l--)
             fg_dispatch(cmd, 5, g_fg_set_up[h][l], pc, g_fg_lvl_w[l], g_fg_lvl_h[l]);
     }
-    /* pass 7: one invocation on the first resolve's set (its frames A and B) -> tags.tag[3] for both resolves */
-    if ((pc.hud_mask & 17u) == 1u)
+    /* pass 7 (HUD boxes on, not always on): one invocation on the first resolve's set (its frames A and B) ->
+     * tags.tag[3] for both resolves */
+    if ((pc.hud_mask & (1024u | 8192u)) == 1024u)
         fg_dispatch(cmd, 7, g_fg_set_resolve[count % 3][0][target & 1], pc, 1, 1);
     for (uint32_t g = 0; g < gens; g++)
     {

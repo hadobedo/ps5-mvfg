@@ -66,7 +66,8 @@ Rules:
 
 ## Known limits
 
-- HUD, minimap and menus are handled by rules; a little ghosting can remain in places.
+- The HUD is found from the game's alpha channel (SDR). With HDR output that channel is the same everywhere, so only
+  the "unchanged between frames" rule keeps the HUD steady there.
 - Some smear can appear right behind fast-moving cars.
 - Water, smoke and particles have no motion vectors; how they look is not well tested yet.
 - Camera cuts show a real frame instead of a generated one (new, not much tested).

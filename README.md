@@ -26,8 +26,8 @@ Built and tested against one title so far (PPSA38500). Moving to another game me
   (`native/m3b3/mvview.inc`), the world-wait stub and the code fingerprint (`native/one/ps5fg.c`,
   `native/one/fingerprint.h` from `native/tools/eboot_fingerprint.py`), and the title ID.
 - **The motion-vector frame generation's calibration** (`native/m3b3/mvfg.comp`): the motion-vector convention and
-  scale, the depth model (reversed-Z, near/far), and the HUD boxes (the minimap panel and compass marker: their
-  places and the pixel tests that tell when they are on screen).
+  scale, the depth model (reversed-Z, near/far), the HUD rule (the game writes alpha 1.0 for its UI), and the HUD
+  boxes (the minimap panel and compass marker: their places and the pixel tests that tell when they are on screen).
 - **Where motion vectors exist at all:** a game without an upscaler that takes them needs another source (or the
   Lossless Scaling path, which needs only the flip hook).
 
@@ -65,8 +65,8 @@ sized its block. Tested on a base PS5, 4.51 (the 4.51 row).
 with (the reghook copies the attribute at every registration), not guessed from the picture: a picture test took SDR
 frames for 10-bit on a base PS5 at 4.51 and gave a flashing yellow wash. A format this build does not know means real
 frames only and a warning in `ps5-worker.txt`; `hdr = on` / `off` in the config overrides it (as do
-`/data/ps5-fg-hdr` / `ps5-fg-sdr`). The resolve unpacks the packed `2:10:10:10` words and packs its output back the
-same way. Every released 120 build has done exactly this, v0.2
+`/data/ps5-fg-hdr` / `ps5-fg-sdr`). Every pass unpacks the packed `2:10:10:10` words and the resolve packs its output back
+the same way (`hdr_packed = off` writes 8-bit instead, for diagnosis only). Every released 120 build has done exactly this, v0.2
 included, and that is the path verified in HDR on a PS5 Pro (an 8-bit write instead gave an acid-washed picture on base
 PS5s). mvfg is selected automatically in HDR; LSFG's chain blends the packed words as four bytes. **Experimental,
 opt-in:** with `/data/ps5-fg-lsfg-hdr` (live) the 120 build's LSFG reads and writes its frame and output views as
