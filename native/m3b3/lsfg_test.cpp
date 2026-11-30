@@ -213,6 +213,7 @@ extern "C" int setenv(const char *name, const char *value, int overwrite); /* th
  * near the top, so on 13.00 every later field read 4 slots off ("expanded" was buf_virt[3]) and the loop
  * refused to arm with return 12 (run fg60-20261128-0733). Rebuild m2inj and the module together. */
 #include "reg_shared.h"
+#include "fgcfg.h" /* /data/ps5-mvfg/config.ini: the live settings */
 #define REG_MAGIC_MIRROR REG_MAGIC
 
 static lsfg::Backend *g_backend = nullptr;
@@ -413,14 +414,22 @@ static bool submit_wait(VkCommandBuffer cmd, const char *what)
 static float flow_scale_wanted(void)
 {
     /* every build reads the flags (a base PS5's GPU does not fit the 30->60 chain at 1.0 next to the game) */
-    struct stat st;
-    if (stat("/data/ps5-fg-flow100", &st) == 0)
+    /* config flow = 50 / 75 / 100 (0 or unset = the build's default), else the old /data/ps5-fg-flow* folders */
+    const int legacy = fgcfg_legacy("/data/ps5-fg-flow100") ? 100
+                       : fgcfg_legacy("/data/ps5-fg-flow75") ? 75
+                       : fgcfg_legacy("/data/ps5-fg-flow50") ? 50
+                                                             : 0;
+    switch (fgcfg_int("flow", legacy))
+    {
+    case 100:
         return 1.0f;
-    if (stat("/data/ps5-fg-flow75", &st) == 0)
+    case 75:
         return 0.75f;
-    if (stat("/data/ps5-fg-flow50", &st) == 0)
+    case 50:
         return 0.5f;
-    return G6_FLOW_SCALE;
+    default:
+        return G6_FLOW_SCALE;
+    }
 }
 
 /* the minimal compute probe (ps5vk's probes/c0/dispatch.spv): one trivial pipeline through
@@ -1741,11 +1750,13 @@ extern "C" __attribute__((visibility("default"))) int module_start(long argc, co
             return 23;
     }
 
-    /* 3. the player's Lossless.dll -> SPIR-V shader modules */
+    /* 3. the player's Lossless.dll -> SPIR-V shader modules (none in the motion-vector-only build) */
+#if !G6_NO_LSFG
     const std::string path = lsfg::FindLosslessDll(LSFG_FOLDER);
     lsfg::ShaderModules modules;
     if (lsfg::LoadShaderModules(path, modules) != lsfg::LosslessStatus::Ok)
         return 9;
+#endif
     mark(6);
 
     /* 4. the LSFG backend */
@@ -1822,6 +1833,22 @@ extern "C" __attribute__((visibility("default"))) int module_start(long argc, co
 #endif
 
     std::string error;
+#if G6_NO_LSFG
+    /* the motion-vector generator only - the frame ring and the output images, no Lossless Scaling */
+    g_backend = new lsfg::Backend();
+    if (!g_backend->CreateImagesOnly(pd, device, allocator, LSFG_W, LSFG_H, LSFG_FORMAT, error))
+    {
+        int fde = open("/data/ps5-lsfg-err.txt", O_WRONLY | O_CREAT | O_TRUNC, 0777);
+        if (fde >= 0)
+        {
+            (void)!write(fde, error.c_str(), error.size());
+            (void)!write(fde, "\n", 1);
+            close(fde);
+        }
+        return 10;
+    }
+    flog("/data/ps5-worker.txt", "frame images: %s\n", g_backend->Notes().c_str());
+#else
     const float g_flow = flow_scale_wanted();
     flog("/data/ps5-worker.txt", "lsfg: optical flow scale %.2f (%s)\n", (double)g_flow,
          g_flow == G6_FLOW_SCALE ? "build default" : "a /data/ps5-fg-flow* override");
@@ -1862,6 +1889,7 @@ extern "C" __attribute__((visibility("default"))) int module_start(long argc, co
         }
         return 10;
     }
+#endif /* G6_NO_LSFG */
 #if G6_ZEROCOPY
     /* zero-copy only if both outputs and both (unmapped, bound) frame images took */
     g_zero_copy = zc_wanted && g_backend->TwoTargets() && g_backend->FrameMapped() == nullptr;
@@ -1895,7 +1923,7 @@ extern "C" __attribute__((visibility("default"))) int module_start(long argc, co
     /* label build: ON again, for 3 frames (counts 0-2) - the warm-up, including the ~5 s first
      * generation, has to happen here: once the hook replaces the game's flips, the game waits on
      * every frame the worker has not flipped yet */
-    static const bool k_run_chain_test = true;
+    static const bool k_run_chain_test = !G6_NO_LSFG; /* no chain to test without Lossless Scaling */
     if (k_run_chain_test)
     {
         const char *const CHAIN_LOG = "/data/ps5-chain.txt";

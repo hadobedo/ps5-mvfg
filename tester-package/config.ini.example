@@ -1,0 +1,14 @@
+# /data/ps5-mvfg/config.ini - the frame generation's settings. The payload creates it on its first run with every
+# setting commented out: each line shows the default. Uncomment a line to change it; a key left out keeps its default
+# (or the old /data/ps5-fg-* switch, if you still have one), so later default changes still reach you.
+# Read again whenever it changes: most settings apply live, while you play.
+# Values: on/off (or yes/no, true/false, 1/0) or a number. Comments start with # or ;.
+
+# --- both builds ---
+# enabled = on                # off: the game's own frames only (frame generation paused)
+# flow = 0                    # Lossless Scaling's optical-flow scale in percent: 50, 75 or 100 (0 = the build's default)
+# console_pro = off         # only if the log says the console could not be identified: off = base PS5 / Slim, on = Pro
+
+# --- 40 -> 120 build ---
+# suspend_points = off        # the driver's suspend point after each step (off is what the 40 -> 120 build was tuned with)
+# gens = -1                   # generated frames per real frame: -1 = from the display (2 at 120 Hz), or 0, 1, 2

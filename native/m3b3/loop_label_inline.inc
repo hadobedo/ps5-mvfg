@@ -224,7 +224,7 @@ static void measure_refresh(int32_t handle)
     /* the owner can force one generated frame at 120 Hz (e.g. 60 fps base): the file's existence */
     {
         struct stat st;
-        if (stat("/data/ps5-fg-x2", &st) == 0)
+        if ((fgcfg_bool("x2", fgcfg_legacy("/data/ps5-fg-x2"))))
             gens = 1, g_period_ticks = g_vblank_ticks * 2;
     }
     g_gens = gens;
@@ -243,11 +243,12 @@ static void measure_refresh(int32_t handle)
 static bool fg_wanted(void)
 {
     struct stat st;
+    (void)st;
 #if G6_MVFG
     if (g_fg_fmt_block)
         return false; /* mvfg.inc: the game's display format no longer matches our registered buffers */
 #endif
-    return stat(FG_OFF_FLAG, &st) != 0;
+    return fgcfg_bool("enabled", !fgcfg_legacy(FG_OFF_FLAG)); /* /data/ps5-mvfg/config.ini (fgcfg.h) */
 }
 /* why fg_wanted() said no, for the pause's counters line */
 static const char *fg_off_reason(void)
@@ -267,9 +268,9 @@ static void poll_live_switches(void)
 {
     struct stat st;
     uint32_t want = g_gens_auto;
-    if (stat("/data/ps5-fg-gens0", &st) == 0)
+    if (((fgcfg_int("gens", fgcfg_legacy("/data/ps5-fg-gens0") ? 0 : (fgcfg_legacy("/data/ps5-fg-gens1") ? 1 : -1)) == 0)))
         want = 0;
-    else if (stat("/data/ps5-fg-gens1", &st) == 0)
+    else if (((fgcfg_int("gens", fgcfg_legacy("/data/ps5-fg-gens0") ? 0 : (fgcfg_legacy("/data/ps5-fg-gens1") ? 1 : -1)) == 1)))
         want = 1;
     if (want != g_gens)
     {
@@ -286,8 +287,8 @@ static void poll_live_switches(void)
     /* the driver's two live switches (patch_driver_ps5flags.py): no suspend point per submission step, no
      * in-stream barrier per compute dispatch - A/B levers for the ~10 ms the game loses per frame (item 39) */
     {
-        const uint32_t flags = (stat("/data/ps5-fg-nosuspend", &st) == 0 ? 1u : 0u) |
-                               (stat("/data/ps5-fg-nobarrier", &st) == 0 ? 2u : 0u);
+        const uint32_t flags = ((!fgcfg_bool("suspend_points", !fgcfg_legacy("/data/ps5-fg-nosuspend"))) ? 1u : 0u) |
+                               ((!fgcfg_bool("compute_barrier", !fgcfg_legacy("/data/ps5-fg-nobarrier"))) ? 2u : 0u);
         if (flags != g_driver_flags && g_vkdevice)
         {
             ps5vk_ps5_set_flags(g_vkdevice, flags);
@@ -310,7 +311,7 @@ static void poll_live_switches(void)
         g_capture_flag_seen = cap;
     }
     {
-        const bool ring = stat("/data/ps5-fg-onecmd", &st) != 0;
+        const bool ring = !(fgcfg_bool("one_cmd", fgcfg_legacy("/data/ps5-fg-onecmd")));
         if (ring != g_cmd_ring_on)
         {
             g_cmd_ring_on = ring;
@@ -321,14 +322,14 @@ static void poll_live_switches(void)
         }
     }
     {
-        const bool hide = stat("/data/ps5-fg-hidegens", &st) == 0;
+        const bool hide = (fgcfg_bool("hide_generated", fgcfg_legacy("/data/ps5-fg-hidegens")));
         if (hide != g_hide_gens)
         {
             g_hide_gens = hide;
             flog("/data/ps5-worker.txt", "live: generated frames %s\n", hide ? "HIDDEN (chains still inline)" : "shown");
         }
     }
-    const bool gate = stat("/data/ps5-fg-gate", &st) == 0;
+    const bool gate = (fgcfg_bool("gate", fgcfg_legacy("/data/ps5-fg-gate")));
     if (gate != g_gate_wanted)
     {
         g_gate_wanted = gate;

@@ -13,6 +13,7 @@
  *   5. m3b3c_main (part_m3b3c.c = m3b3c.c unchanged): load the module into the same pid.
  * Progress: stdout/klog ("ps5-fg:") and /data/ps5-fg-loader.txt.
  */
+#include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
 #include <stdarg.h>
@@ -22,6 +23,7 @@
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
+#include <sys/stat.h>
 #include <sys/sysctl.h>
 #include <sys/user.h>
 
@@ -40,14 +42,17 @@ int m3b3c_main(void);
 #define VA_REG_DATA 0xe7c6000u            /* m2inj's reg_shared */
 #define VA_APPLY_SLOT (0xa34c4e0u + 13u * 8u) /* the fallback upscaler's vtable, slot 13 = apply (mvview.inc) */
 #define VA_APPLY_ORIG 0x62eae60u
-#define VA_STUB 0x8f6af80u                /* the cave's gap after the reghook blob (0x8f6a000 + 3877 bytes; m2r/build.sh checks it ends before here) */
-#define VA_STUB_END 0x8f6b000u            /* m3b3c's threadblob starts here */
+#define VA_STUB 0x8f6b580u                /* the cave's gap after the reghook blob (cave 0x8f6a600 + 0xf80; m2r/build.sh checks the blob ends before here) */
+#define VA_STUB_END 0x8f6b880u            /* vi-patch's next block starts here (m3b3c's threadblob is at 0x8f6b8d0) */
 #define VA_ALLOC_DATA 0xe7c7000u          /* m3b3c's alloc_shared */
 #define VA_EBOOT_END 0xe7c8000u
 #define VA_COUNT (VA_EBOOT_END - 8u)      /* the stub's call counter: the image's last 8 bytes, past both structs */
 #define LOG_PATH "/data/ps5-fg-loader.txt"
 #ifndef ONE_60
 #define ONE_60 0 /* build.sh VARIANT=60: the 30->60 Lossless Scaling module (m3b3c.elf 9ee710a7) */
+#endif
+#ifndef ONE_NO_LSFG
+#define ONE_NO_LSFG 0 /* build.sh NO_LSFG=1: the motion-vector module without Lossless Scaling (no Lossless.dll needed) */
 #endif
 #ifndef ONE_TESTER
 #define ONE_TESTER 0 /* build.sh TESTER=1: no Lossless.dll inside (the player brings their own) */
@@ -60,7 +65,11 @@ int m3b3c_main(void);
 #if ONE_60
 #define ONE_NAME_V "30->60, Lossless Scaling (the module of m3b3c.elf 9ee710a7)"
 #else
-#define ONE_NAME_V "40->120, motion-vector frame generation"
+#if ONE_NO_LSFG
+#define ONE_NAME_V "40->120 at 120 Hz / 30->60 at 60 Hz, motion-vector frame generation (no Lossless Scaling needed)"
+#else
+#define ONE_NAME_V "40->120 at 120 Hz / 30->60 at 60 Hz, motion-vector frame generation"
+#endif
 #endif
 #if ONE_TESTER
 #define ONE_NAME_T ONE_NAME_V ", tester build"
@@ -106,6 +115,29 @@ static void out(const char *fmt, ...) {
         (void)write(fd, line, strlen(line));
         close(fd);
     }
+}
+/* the default settings file (tester-package/config.ini.example, embedded by build.sh), written once when there is none:
+ * the player gets a file to edit without looking for it. An existing file is never touched. */
+extern const char _binary_config_ini_example_start[], _binary_config_ini_example_end[];
+static void write_default_config(void) {
+    struct stat st;
+    if (stat("/data/ps5-mvfg/config.ini", &st) == 0)
+        return;
+    (void)mkdir("/data/ps5-mvfg", 0777);
+    const int fd = open("/data/ps5-mvfg/config.ini", O_WRONLY | O_CREAT | O_EXCL, 0777);
+    if (fd < 0) {
+        out("could not create /data/ps5-mvfg/config.ini (errno %d): running with the default settings\n", errno);
+        return;
+    }
+    const size_t n = (size_t)(_binary_config_ini_example_end - _binary_config_ini_example_start);
+    const ssize_t w = write(fd, _binary_config_ini_example_start, n);
+    close(fd);
+    if (w != (ssize_t)n) {
+        (void)unlink("/data/ps5-mvfg/config.ini");
+        out("could not write /data/ps5-mvfg/config.ini: running with the default settings\n");
+        return;
+    }
+    out("created /data/ps5-mvfg/config.ini with the default settings (edit it to change them; most apply live)\n");
 }
 static void sleep_ms(long ms) {
     struct timespec ts = {ms / 1000, (ms % 1000) * 1000000L};
@@ -170,6 +202,21 @@ static int wr(pid_t pid, uintptr_t addr, const void *src, size_t n) {
     return -1;
 }
 /* an 8-byte pointer the game reads (GOT / vtable slot): written with the game stopped, as m2inj's set_got */
+/* A write into the game's code pages: the bytes around [addr, addr + n) are read from the game first and the write is
+ * made from that copy, so a kernel that copies more than n only writes back the game's own bytes (see m2inj.c). */
+static int wr_code(pid_t pid, uintptr_t addr, const void *src, size_t n) {
+    const uintptr_t lo = addr & ~(uintptr_t)0xfff, hi = (addr + n + 0xfff) & ~(uintptr_t)0xfff;
+    uint8_t *page = malloc(hi - lo);
+    if (!page)
+        return -1;
+    int r = -1;
+    if (rd(pid, lo, page, hi - lo) == 0) {
+        memcpy(page + (addr - lo), src, n);
+        r = wr(pid, addr, page + (addr - lo), n);
+    }
+    free(page);
+    return r;
+}
 static int set_ptr(pid_t pid, uintptr_t at, uint64_t value) {
     const int stopped = (kill(pid, SIGSTOP) == 0);
     if (stopped)
@@ -285,7 +332,7 @@ static int wait_for_world(pid_t pid, uintptr_t base) {
     const uint64_t o64 = orig;
     memcpy(code + 10, &o64, 8);
     const uint64_t zero = 0;
-    if (wr(pid, count, &zero, 8) != 0 || wr(pid, stub, code, sizeof(code)) != 0) {
+    if (wr(pid, count, &zero, 8) != 0 || wr_code(pid, stub, code, sizeof(code)) != 0) {
         out("could not write the counting stub: stopping\n");
         return 0;
     }
@@ -336,7 +383,8 @@ int main(void) {
     (void)unlink(LOG_PATH);
     out("ps5-fg: one payload (" ONE_NAME ") - catch the launch, wait for the game world, load frame generation\n");
     raise_rights();
-#if ONE_TESTER
+    write_default_config();
+#if ONE_TESTER && !ONE_NO_LSFG
     if (!tester_dll_ok()) {
         out("ps5-fg: done\n");
         return 1;

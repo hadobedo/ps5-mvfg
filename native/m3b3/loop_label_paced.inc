@@ -79,7 +79,8 @@ static int32_t flip_retry(int32_t handle, int32_t index, int32_t mode, int64_t a
 static bool fg_wanted(void)
 {
     struct stat st;
-    return stat(FG_OFF_FLAG, &st) != 0;
+    (void)st;
+    return fgcfg_bool("enabled", !fgcfg_legacy(FG_OFF_FLAG)); /* /data/ps5-mvfg/config.ini (fgcfg.h) */
 }
 
 /* a pause, not an error: the hook forwards the game's own flips again at once, the worker drains

@@ -17,6 +17,7 @@ runs/
 # generated during the one-payload builds
 native/one/tester-obj-*/
 native/one/v60/
+native/one/cfg-obj/
 # packages (shared by hand, not from here)
 *.zip
 # local

@@ -1,8 +1,9 @@
 # ps5-mvfg
 
-Frame generation injected into a PS5 game on a jailbroken PS5 Pro: 40 -> 120 fps with its own motion-vector frame
+Frame generation injected into a PS5 game on a jailbroken PS5 (base, Slim or Pro): 40 -> 120 fps with its own motion-vector frame
 generation (the game's motion vectors and depth, like FSR 3 / DLSS frame generation), and 30 -> 60 with Lossless
-Scaling's frame generation. Research code.
+Scaling's frame generation. The motion-vector build also does 30 -> 60 when the console outputs 60 Hz (1 generated
+frame per real one; not tested yet). Research code.
 
 **License: GPL-3.0-or-later** (see `LICENSE`). The payload links the GPL-3.0 PS5 Vulkan driver in `driver/`
 (`Copyright (C) 2026 Mihawk-99`), so the whole work is GPL-3.0. **Building: see `BUILD.md`.**
@@ -35,11 +36,15 @@ Not tied to the game: the Vulkan driver (`driver/`), the Lossless Scaling port, 
 ## What is tied to the firmware
 
 Only the launch hook's memory recipe, one row per firmware in `native/m2r/fw_profiles.h`, picked at startup from
-`kernel_get_fw_version()`. A firmware without a row is refused before anything is written.
+`kernel_get_fw_version()`. A firmware without a row is refused; a build with `FW_ALLOW_UNKNOWN=1` runs it with the generic
+values (the same as every row except 13.00) and logs it as untested.
 
 | Firmware | Status |
 |---|---|
 | 13.00 | tested (the original values) |
+| 4.51 | tested (base PS5, 40 → 120 with motion vectors, SDR and HDR, VI-Patch loaded) |
+| 6.02 | runs (base PS5, 40 → 120 with motion vectors, `pssroff.elf` sent first; reported by a tester), so `tested = 0` |
+| 8.00 | runs (base PS5, 40 → 120 at 120 Hz; its backport leaves the PSSR check live, accepted on a base PS5), so `tested = 0` |
 | 11.60 | runs (one PS5 Pro, 40 → 120), with "PSSR off" on backports that keep PSSR; flicker and FPS drops not solved yet, so `tested = 0` |
 | 11.40 (base PS5) | tested (one base PS5, 40 → 120 at 2560x1440, HDR auto-detected: 28.9 real + 28.6 generated fps over 228 s). Needs the **"GPU memory -1 GiB (base PS5)"** patch and a build with `SF_POOL_BYTES=0`, see below |
 | 13.60 (PS5 Pro) | runs (one PS5 Pro, 30 → 60 on a 60 Hz TV, SDR: LSFG 29.4 + 29.3 fps, mvfg 30.0 + 29.9 fps). Needs the 5.xx+ backport with the bp_helper shim (PSSR already stubbed); without a backport only ~135 MiB stay free. Short sessions only, so `tested = 0` |
@@ -93,7 +98,7 @@ bash native/m2r/tests/run_hook_fw_test.sh
 It runs the original `reghook.c` (from the repo's first commit) and the current one against a simulated game and
 requires the 13.00 behaviour to stay byte-identical.
 
-Not included: Lossless.dll (a paid app - each user needs their own copy), builds, frame captures, working notes.
+Not included: Lossless.dll (a paid app - only the Lossless Scaling builds need it, each user brings their own copy), builds, frame captures, working notes.
 
 ## Contributors
 
