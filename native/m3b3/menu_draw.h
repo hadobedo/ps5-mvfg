@@ -132,6 +132,8 @@ struct md_view
     int real_fps, gen_fps;  /* < 0: still measuring */
     bool hdr;
 };
+/* the main page's rows: MD_ITEMS, or menu.inc's copy with the LSFG rows marked UNAVAILABLE when LSFG cannot run */
+static const md_item *g_md_main = MD_ITEMS;
 static inline const md_item *md_page_items(int page, int *count)
 {
     if (page == 2)
@@ -140,7 +142,7 @@ static inline const md_item *md_page_items(int page, int *count)
         return g_md_xitems;
     }
     *count = page ? (int)PI_COUNT : (int)MI_COUNT;
-    return page ? MD_PITEMS : MD_ITEMS;
+    return page ? MD_PITEMS : g_md_main;
 }
 
 /* ---- small maths without libm ---- */

@@ -1,8 +1,9 @@
 # ps5-mvfg
 
-Frame generation injected into a PS5 game on a jailbroken PS5 Pro: 40 -> 120 fps with its own motion-vector frame
+Frame generation injected into a PS5 game on a jailbroken PS5 (base, Slim or Pro): 40 -> 120 fps with its own motion-vector frame
 generation (the game's motion vectors and depth, like FSR 3 / DLSS frame generation), and 30 -> 60 with Lossless
-Scaling's frame generation. Research code.
+Scaling's frame generation. The motion-vector build also does 30 -> 60 when the console outputs 60 Hz (1 generated
+frame per real one; not tested yet). Research code.
 
 The 120 builds use the motion-vector generator by default, in SDR and HDR (before v0.5 SDR started on Lossless
 Scaling's LSFG unless `/data/ps5-fg-mvfg` existed). The in-game menu's **Generator** row, or the folder
@@ -59,6 +60,9 @@ fit and the game's own large GPU block no longer does, so the game stops at star
 |---|---|
 | 4.50 (base PS5) | runs (one console, 229 s, 29.9 real + 59.4 generated fps at 119.88 Hz). Short session and visual quality unconfirmed, so `tested = 0`. Needs the base PS5 memory patch and `SF_POOL_BYTES=0`; see `docs/base-ps5-4.50/`. |
 | 13.00 | tested (the original values) |
+| 4.51 | runs (base PS5, 40 → 120 with motion vectors, SDR and HDR, VI-Patch loaded, many sessions), so far with a 1280 MiB tile-heap reserve rather than the automatic "GPU memory -1 GiB" (1024 MiB): `tested = 0` |
+| 6.02 | runs (base PS5, 40 → 120 with motion vectors, `pssroff.elf` sent first, 1280 MiB tile-heap reserve; one tester report), so `tested = 0` |
+| 8.00 | runs (one base PS5, 40 → 120 at 120 Hz, 1280 MiB tile-heap reserve; its backport leaves the PSSR check live), so `tested = 0` |
 | 11.60 | runs (one PS5 Pro, 40 → 120), with "PSSR off" on backports that keep PSSR; flicker and FPS drops not solved yet, so `tested = 0` |
 | 11.40 (base PS5) | tested (one base PS5, 40 → 120 at 2560x1440, HDR auto-detected: 28.9 real + 28.6 generated fps over 228 s). Needs the **"GPU memory -1 GiB (base PS5)"** patch and a build with `SF_POOL_BYTES=0`, see below |
 | 13.60 (PS5 Pro) | runs (one PS5 Pro, 30 → 60 on a 60 Hz TV, SDR: LSFG 29.4 + 29.3 fps, mvfg 30.0 + 29.9 fps). Needs the 5.xx+ backport with the bp_helper shim (PSSR already stubbed); without a backport only ~135 MiB stay free. Short sessions only, so `tested = 0` |
@@ -161,7 +165,7 @@ bash native/m2r/tests/run_hook_fw_test.sh
 It runs the original `reghook.c` (from the repo's first commit) and the current one against a simulated game and
 requires the 13.00 behaviour to stay byte-identical.
 
-Not included: Lossless.dll (a paid app - each user needs their own copy), builds, frame captures, working notes.
+Not included: Lossless.dll (a paid app - only the Lossless Scaling builds need it, each user brings their own copy), builds, frame captures, working notes.
 
 ## Contributors
 

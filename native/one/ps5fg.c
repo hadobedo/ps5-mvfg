@@ -46,9 +46,9 @@ int m3b3c_main(void);
 #define VA_APPLY_ORIG 0x62eae60u
 #define VA_APPLY_SLOT_PSSR (0xa34c440u + 13u * 8u) /* PSSR upscaler's vtable, slot 13 = apply (mvview.inc) */
 #define VA_APPLY_ORIG_PSSR 0x62e6c60u
-#define VA_STUB 0x8f6af80u                         /* fallback counting stub in the cave's gap after the reghook blob (0x8f6a000 + 3877 bytes; m2r/build.sh checks it ends before here) */
-#define VA_STUB_PSSR 0x8f6afa0u                    /* PSSR counting stub in the cave's gap */
-#define VA_STUB_END 0x8f6b000u                     /* m3b3c's threadblob starts here */
+#define VA_STUB 0x8f6b580u                         /* fallback counting stub in the cave's gap after the reghook blob (cave 0x8f6a600 + 0xf80; m2r/build.sh checks the blob ends before here) */
+#define VA_STUB_PSSR 0x8f6b5a0u                    /* PSSR counting stub in the cave's gap */
+#define VA_STUB_END 0x8f6b880u                     /* vi-patch's next block starts here (m3b3c's threadblob is at 0x8f6b8d0) */
 #define VA_ALLOC_DATA 0xe7c7000u          /* m3b3c's alloc_shared */
 #define VA_EBOOT_END 0xe7c8000u
 #define VA_COUNT (VA_EBOOT_END - 8u)      /* the stub's call counter: the image's last 8 bytes, past both structs */
@@ -60,6 +60,9 @@ int m3b3c_main(void);
 #define ARMED_LOCK "/data/ps5-fg-armed.pid"
 #ifndef ONE_60
 #define ONE_60 0 /* build.sh VARIANT=60: the 30->60 Lossless Scaling module (m3b3c.elf 9ee710a7) */
+#endif
+#ifndef ONE_LSFG_OPTIONAL
+#define ONE_LSFG_OPTIONAL 0 /* build.sh LSFG_OPTIONAL=1: a module whose LSFG runs only with a valid Lossless.dll (else motion vectors only) */
 #endif
 #ifndef ONE_TESTER
 #define ONE_TESTER 0 /* build.sh TESTER=1: no Lossless.dll inside (the player brings their own) */
@@ -75,7 +78,11 @@ int m3b3c_main(void);
 #if ONE_60
 #define ONE_NAME_V "30->60, Lossless Scaling (the module of m3b3c.elf 9ee710a7)"
 #else
-#define ONE_NAME_V "40->120, motion-vector frame generation"
+#if ONE_LSFG_OPTIONAL
+#define ONE_NAME_V "40->120 at 120 Hz / 30->60 at 60 Hz, motion-vector frame generation (Lossless.dll optional: LSFG with it)"
+#else
+#define ONE_NAME_V "40->120 at 120 Hz / 30->60 at 60 Hz, motion-vector frame generation"
+#endif
 #endif
 #if ONE_TESTER
 #define ONE_NAME_T ONE_NAME_V ", tester build"
@@ -219,6 +226,21 @@ static int wr(pid_t pid, uintptr_t addr, const void *src, size_t n) {
         return 0;
     return -1;
 }
+/* A write into the game's code pages: the bytes around [addr, addr + n) are read from the game first and the write is
+ * made from that copy, so a kernel that copies more than n only writes back the game's own bytes (see m2inj.c). */
+static int wr_code(pid_t pid, uintptr_t addr, const void *src, size_t n) {
+    const uintptr_t lo = addr & ~(uintptr_t)0xfff, hi = (addr + n + 0xfff) & ~(uintptr_t)0xfff;
+    uint8_t *page = malloc(hi - lo);
+    if (!page)
+        return -1;
+    int r = -1;
+    if (rd(pid, lo, page, hi - lo) == 0) {
+        memcpy(page + (addr - lo), src, n);
+        r = wr(pid, addr, page + (addr - lo), n);
+    }
+    free(page);
+    return r;
+}
 /* 8-byte pointers the game reads (GOT / vtable slots): written with the game stopped, as m2inj's set_got.
  * If rollback is non-NULL and a later write fails, any earlier writes are restored inside the same stop. */
 static int set_ptrs(pid_t pid, size_t n, const uintptr_t *at, const uint64_t *value, const uint64_t *rollback) {
@@ -347,7 +369,7 @@ static int install_count_stub(pid_t pid, uintptr_t stub, uintptr_t count, uintpt
     memcpy(code + 4, &rel32, 4);
     const uint64_t o64 = orig;
     memcpy(code + 10, &o64, 8);
-    return wr(pid, stub, code, sizeof(code));
+    return wr_code(pid, stub, code, sizeof(code));
 }
 
 /* 1 = the game is drawing its world; 0 = gave up (the game ended, timed out, or the stub could not go in) */
@@ -530,7 +552,9 @@ int main(void) {
     out("ps5-fg: one payload (" ONE_NAME ") - catch the launch, wait for the game world, load frame generation\n");
     raise_rights();
     report_switches();
-#if ONE_TESTER
+#if ONE_TESTER && ONE_LSFG_OPTIONAL
+    (void)tester_dll_ok(); /* only says whether LSFG will be available: the module checks again and decides */
+#elif ONE_TESTER
     if (!tester_dll_ok()) {
         out("ps5-fg: done\n");
         return 1;

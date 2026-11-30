@@ -196,16 +196,22 @@ static int game_check(pid_t pid, uintptr_t base) {
             for (uint32_t i = 0; i < n; i++)
                 h = (h ^ buf[i]) * 0x100000001b3ull;
         }
-    int cave_ok = 1, first = -1;
-    for (uint32_t off = 0; off < FP_CAVE_LEN && cave_ok; off += (uint32_t)sizeof(buf)) {
-        if (rd(pid, base + FP_CAVE_VA + off, buf, sizeof(buf)) != 0) {
-            cave_ok = 0;
-            break;
+    /* the caves we write into (fingerprint.h FP_CAVES), each must read as one repeated byte */
+    int cave_ok = 1;
+    for (size_t c = 0; c < sizeof(FP_CAVES) / sizeof(FP_CAVES[0]) && cave_ok; c++) {
+        int first = -1;
+        for (uint32_t off = 0; off < FP_CAVES[c].len && cave_ok; off += (uint32_t)sizeof(buf)) {
+            const uint32_t left = FP_CAVES[c].len - off;
+            const uint32_t n = left < sizeof(buf) ? left : (uint32_t)sizeof(buf);
+            if (rd(pid, base + FP_CAVES[c].va + off, buf, n) != 0) {
+                cave_ok = 0;
+                break;
+            }
+            if (first < 0)
+                first = buf[0];
+            for (uint32_t i = 0; i < n && cave_ok; i++)
+                cave_ok = buf[i] == (uint8_t)first;
         }
-        if (first < 0)
-            first = buf[0];
-        for (size_t i = 0; i < sizeof(buf) && cave_ok; i++)
-            cave_ok = buf[i] == (uint8_t)first;
     }
     out("  code fingerprint %016lx (expected %016lx), code cave %s\n", (unsigned long)h, (unsigned long)FP_HASH,
         cave_ok ? "empty" : "NOT EMPTY");
@@ -219,25 +225,27 @@ static int game_check(pid_t pid, uintptr_t base) {
             {0x8f6b880, 79, "VI-Patch Unlock hidden settings (payload)"},
             {0x8f6bfa8, 80, "VI-Patch FOV (payload)"},
         };
-        static uint8_t cave[FP_CAVE_LEN];
-        if (rd(pid, base + FP_CAVE_VA, cave, sizeof(cave)) == 0) {
+        /* the whole last page of the text, where both caves and VI-Patch's blocks sit */
+        enum { SCAN_VA = 0x8f6a000u, SCAN_LEN = 0x2000u };
+        static uint8_t cave[SCAN_LEN];
+        if (rd(pid, base + SCAN_VA, cave, sizeof(cave)) == 0) {
             uint32_t i = 0;
-            while (i < FP_CAVE_LEN) {
+            while (i < SCAN_LEN) {
                 if (!cave[i]) {
                     i++;
                     continue;
                 }
                 uint32_t j = i, zeros = 0;
-                for (uint32_t k = i; k < FP_CAVE_LEN && zeros < 16; k++) {
+                for (uint32_t k = i; k < SCAN_LEN && zeros < 16; k++) {
                     zeros = cave[k] ? 0 : zeros + 1;
                     if (cave[k])
                         j = k + 1;
                 }
                 const char *who = 0;
                 for (size_t k = 0; k < sizeof(KNOWN) / sizeof(KNOWN[0]); k++)
-                    if (FP_CAVE_VA + i < KNOWN[k].va + KNOWN[k].len && KNOWN[k].va < FP_CAVE_VA + j)
+                    if (SCAN_VA + i < KNOWN[k].va + KNOWN[k].len && KNOWN[k].va < SCAN_VA + j)
                         who = KNOWN[k].who;
-                out("    in use: %#x..%#x (%u bytes)%s%s\n", FP_CAVE_VA + i, FP_CAVE_VA + j, j - i, who ? " = " : "",
+                out("    in use: %#x..%#x (%u bytes)%s%s\n", SCAN_VA + i, SCAN_VA + j, j - i, who ? " = " : "",
                     who ? who : " (unknown)");
                 i = j;
             }

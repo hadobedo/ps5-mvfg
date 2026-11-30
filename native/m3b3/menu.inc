@@ -268,6 +268,20 @@ static void menu_read_switches(void)
     g_mval[MI_HUDRECT] = flag_on("nohudmask") ? 1 : 0;
     g_mval[MI_LSFGHDR] = flag_on("lsfg-hdr") ? 1 : 0;
     g_mval[MI_FLOW] = flag_on("flow100") ? 3 : flag_on("flow75") ? 2 : flag_on("flow50") ? 1 : 0;
+    if (!g_lsfg_avail)
+    {
+        /* LSFG cannot run (no valid Lossless.dll, lsfg_test.cpp): its three rows become single-value rows that say so.
+         * Their switches are left as they are (not written below), for a later launch with the DLL. */
+        static md_item rows[MI_COUNT];
+        for (int i = 0; i < MI_COUNT; i++)
+            rows[i] = MD_ITEMS[i];
+        rows[MI_ENGINE] = {"✦", "Generator", 1, {"MOTION"},
+                           "LSFG is unavailable: no Lossless Scaling 3.2.2.0\nLossless.dll in /data/ps5-lsfg."};
+        rows[MI_LSFGHDR] = {"☀", "LSFG in HDR", 1, {"UNAVAILABLE"}, "Needs Lossless Scaling 3.2.2.0's Lossless.dll\nin /data/ps5-lsfg."};
+        rows[MI_FLOW] = {"≋", "LSFG flow scale", 1, {"UNAVAILABLE"}, "Needs Lossless Scaling 3.2.2.0's Lossless.dll\nin /data/ps5-lsfg."};
+        g_md_main = rows;
+        g_mval[MI_ENGINE] = g_mval[MI_LSFGHDR] = g_mval[MI_FLOW] = 0;
+    }
     g_pval[PI_STATS] = flag_on("stats") ? 1 : 0;
     g_pval[PI_FPS] = flag_on("patch-fps-unlock") ? 1 : flag_on("patch-fps-40") ? 2 : flag_on("patch-fps-full") ? 3 : 0;
     g_pval[PI_120HZ] = flag_on("patch-120hz") ? 1 : 0;
@@ -282,17 +296,23 @@ static void menu_write_switches(void)
 {
     flag_set("gens0", g_mval[MI_GEN] == 2);
     flag_set("gens1", g_mval[MI_GEN] == 1);
-    flag_set("lsfg", g_mval[MI_ENGINE] == 1);
-    flag_set("mvfg", g_mval[MI_ENGINE] == 0); /* the old opt-in flag, kept in step for older builds */
+    if (g_lsfg_avail) /* without LSFG its rows are fixed: the player's LSFG switches stay for a launch with the DLL */
+    {
+        flag_set("lsfg", g_mval[MI_ENGINE] == 1);
+        flag_set("mvfg", g_mval[MI_ENGINE] == 0); /* the old opt-in flag, kept in step for older builds */
+    }
     flag_set("hudalways", g_mval[MI_HUDBOX] == 0);
     flag_set("huddetect", g_mval[MI_HUDBOX] == 1); /* the old opt-in, kept in step for older builds */
     flag_set("nostale", g_mval[MI_STALE] == 1);
     flag_set("nocut", g_mval[MI_CUT] == 1);
     flag_set("nohudmask", g_mval[MI_HUDRECT] == 1);
-    flag_set("lsfg-hdr", g_mval[MI_LSFGHDR] == 1);
-    flag_set("flow50", g_mval[MI_FLOW] == 1);
-    flag_set("flow75", g_mval[MI_FLOW] == 2);
-    flag_set("flow100", g_mval[MI_FLOW] == 3);
+    if (g_lsfg_avail)
+    {
+        flag_set("lsfg-hdr", g_mval[MI_LSFGHDR] == 1);
+        flag_set("flow50", g_mval[MI_FLOW] == 1);
+        flag_set("flow75", g_mval[MI_FLOW] == 2);
+        flag_set("flow100", g_mval[MI_FLOW] == 3);
+    }
     flag_set("stats", g_pval[PI_STATS] == 1); /* the stats overlay: at once (the menu thread follows g_pval) */
     /* the game patches: the one payload applies them at the next launch (native/one/patches.inc) */
     flag_set("patch-fps-unlock", g_pval[PI_FPS] == 1);

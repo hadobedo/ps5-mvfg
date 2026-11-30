@@ -64,7 +64,9 @@ static const struct {
     {0xa3ea780u, 8u, "the menu's controller hook (menu.inc)"},
     {0x8f67550u, 0x10u, "the PSSR check (frame generation sets it)"},
     {0xa3ea860u, 8u, "the PSSR check (frame generation sets it)"},
-    {FP_CAVE_VA, FP_CAVE_LEN, "frame generation's code cave"},
+    /* fingerprint.h FP_CAVES: the gaps VI-Patch leaves, where frame generation's code goes */
+    {0x8f6a600u, 0x1280u, "frame generation's code cave"},
+    {0x8f6b8d0u, 0x6d8u, "frame generation's code cave"},
     {VA_APPLY_SLOT, 8u, "the upscaler hook (mvview)"},
     {VA_APPLY_SLOT_PSSR, 8u, "the upscaler hook (mvview)"},
     {0x2afbfc0u, 0x100u, "the upscaler the motion vectors come from"},

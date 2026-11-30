@@ -9,9 +9,11 @@ the module's copy-out is a plain memcpy instead of ps5vk's ~50 ms CPU linear->ti
 
 Run AFTER patch_lsfg_host.py on the /tmp work copy; setup.sh runs it unless
 G6_OUTPUT_LINEAR=1. The module detects the tiling itself (the output's 2 MiB alignment)."""
+import os as _os_stage
+STAGE = _os_stage.environ.get("G6_STAGE", "/tmp")  # where setup.sh stages the build inputs
 import sys
 
-path = "/tmp/lsfg-src/lsfg_backend.cpp"
+path = STAGE + "/lsfg-src/lsfg_backend.cpp"
 old = ("\t\tVK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,\n"
        "\t\t/* the game: host-visible, the module CPU-copies the generated frame out */ true);")
 new = ("\t\tVK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |\n"
