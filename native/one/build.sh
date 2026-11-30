@@ -39,6 +39,7 @@ M2="$(cd "$HERE/../m3b2" && pwd)"
 M2R="$(cd "$HERE/../m2r" && pwd)"
 VARIANT=${VARIANT:-120}
 TESTER=${TESTER:-0}
+NO_LSFG=${NO_LSFG:-0}   # 1: the module was built with G6_NO_LSFG=1 (motion vectors only; no Lossless.dll check)
 DIAG=${DIAG:-0}
 # MODULE_FROM=<a built ps5-fg*.elf / m3b3c*.elf>: take the embedded module out of that payload (its
 # _binary_vk_bin_start/_end symbols) instead of the last m3b3 build's - for building the loader without the module
@@ -94,6 +95,13 @@ want=$(python3 -I -c 'import hashlib,sys; print(hashlib.sha256(b"".join(open(p,"
 grep -q "REGHOOK_SRC_HASH \"$want\"" "$M2R/reghook_blob.h" || {
   echo "m2r/reghook_blob.h is stale (not built from the current reghook.c + reg_shared.h): run native/m2r/build.sh first"; exit 1; }
 DLLO=("$M3/lossless_blob.o")
+# a module built with G6_NO_LSFG=1 carries this note: then the payload needs no Lossless.dll, whatever NO_LSFG says
+if [ "$NO_LSFG" != 1 ] && grep -aq "frame ring + outputs only (no Lossless Scaling)" "$VKBIN" 2>/dev/null; then
+  NO_LSFG=1; echo "the module was built without Lossless Scaling (G6_NO_LSFG=1): no Lossless.dll check"
+fi
+if [ "$NO_LSFG" = 1 ]; then DEFS="$DEFS -DONE_NO_LSFG=1"; fi
+# FW_ALLOW_UNKNOWN=1: a firmware with no row in fw_profiles.h runs with the generic values (logged as untested)
+if [ "${FW_ALLOW_UNKNOWN:-0}" = 1 ]; then DEFS="$DEFS -DFW_ALLOW_UNKNOWN=1"; fi
 if [ "$TESTER" = 1 ]; then
   OUT="${OUT%.elf}-tester.elf"; DEFS="$DEFS -DONE_TESTER=1 -DM3B3C_EMBED_DLL=0"; DLLO=()
   # no user name in a build for others: the module copy is scrubbed (scrub.py), the result is checked below

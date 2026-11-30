@@ -7,7 +7,7 @@ LLVM_BIN=${LLVM_BIN:-$HOME/rps5/toolchain/LLVM-22.1.8-Linux-X64/bin}
 export PATH=$LLVM_BIN:$PATH
 export LD_LIBRARY_PATH=$HOME/rps5/shimlib:${LD_LIBRARY_PATH:-}
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-B=/tmp/ps5-m3b2; rm -rf "$B"; mkdir -p "$B"
+B=${G6_STAGE:-/tmp}/ps5-m3b2; rm -rf "$B"; mkdir -p "$B"
 
 blob() { # <src.c> <ld> <array-name> <placeholder-hex-le-or-none> <out.h>
   local src=$1 ld=$2 name=$3 ph=$4 out=$5
@@ -18,14 +18,18 @@ blob() { # <src.c> <ld> <array-name> <placeholder-hex-le-or-none> <out.h>
   "$LLVM_BIN/llvm-objcopy" -O binary --only-section=.text "$B/$name.elf" "$B/$name.bin"
   if "$LLVM_BIN/llvm-readelf" -r "$B/$name.o" 2>/dev/null | grep -E 'R_X86'; then echo "FAIL: $name has relocations"; exit 1; fi
   if "$LLVM_BIN/llvm-objdump" -d "$B/$name.elf" | grep -q '(%rip)'; then echo "FAIL: $name RIP-relative"; exit 1; fi
-  python3 - "$B/$name.bin" "$HERE/$out" "$name" "$ph" <<'EOF'
+  # the thread entry's offset in the blob (.text is linked at 0), for the loader's build-time check (m3b3c.c)
+  local entry; entry=$("$LLVM_BIN/llvm-nm" "$B/$name.elf" | awk '$3 == "__thread_entry" {print $1}')
+  python3 - "$B/$name.bin" "$HERE/$out" "$name" "$ph" "${entry:-none}" <<'EOF'
 import sys
-data = open(sys.argv[1], 'rb').read(); out = sys.argv[2]; name = sys.argv[3]; ph = sys.argv[4]
+data = open(sys.argv[1], 'rb').read(); out = sys.argv[2]; name = sys.argv[3]; ph = sys.argv[4]; entry = sys.argv[5]
 if ph != "none":
     need = int(ph, 16).to_bytes(8, 'little')
     assert data.count(need) == 1, f"{name}: placeholder occurs {data.count(need)} times"
 with open(out, 'w') as f:
     f.write("/* generated */\n#pragma once\n")
+    if entry != "none":
+        f.write(f"#define {name.upper()}_ENTRY_OFF 0x{int(entry, 16):x}u /* __thread_entry */\n")
     f.write(f"static const unsigned int {name}_len = {len(data)};\nstatic const unsigned char {name}[] = {{\n")
     for i in range(0, len(data), 16):
         f.write("  " + ", ".join(f"0x{x:02x}" for x in data[i:i+16]) + ",\n")

@@ -35,8 +35,9 @@ None of these are ours to redistribute — get them from their own sources and p
    scripts default to the `-18` toolchain and `sdk285`; override `CC`, `LLD`, `OBJCOPY`, `PS5_PAYLOAD_SDK`).
 3. **Vulkan headers** (Khronos) at `VULKAN_INC` (default `$HOME/build-328/3rdparty/vulkan/include`). VKLoader + VMA
    (AMD, MIT) are in the repo (`native/m3b3/vkloader/`), staged by `native/m3b3/setup.sh`.
-4. **Lossless Scaling 3.2.2.0** — your own `Lossless.dll`, for the module's shaders. Put it at the repo root (the
-   module build reads `$LOSSLESS_DLL`, default `<repo>/Lossless.dll`). It is a paid app; it is never committed.
+4. **Lossless Scaling 3.2.2.0** — your own `Lossless.dll`, for the module's shaders, only for the builds with Lossless
+   Scaling inside (not with `G6_NO_LSFG=1`). Put it at the repo root (the module build reads `$LOSSLESS_DLL`, default
+   `<repo>/Lossless.dll`). It is a paid app; it is never committed.
 
 The **LSFG backend sources** are now in the repo (`third_party/lsfg-vk/`, GPL-3.0, third-party); `setup.sh` uses
 them automatically unless you override `LSFG_REF`.
@@ -47,8 +48,10 @@ them automatically unless you override `LSFG_REF`.
 # 0. the SCE link tool (needs clang++ with C++20)
 clang++ -O2 -std=c++20 native/tool/*.cpp -lz -o /tmp/g6mod/ps5-native-tool
 
-# 1. the in-game module (links driver/prebuilt by default; set VK to use your own driver build)
-G6_MULTIGEN=1 G6_INLINE=1 G6_MVFG=1 bash native/m3b3/build-m3b3c.sh
+# 1. the in-game module (links driver/prebuilt by default; set VK to use your own driver build).
+#    G6_NO_LSFG=1: motion vectors only, no Lossless.dll needed to build or run (the tester build); without it the
+#    module carries Lossless Scaling too and the payload checks the player's Lossless.dll
+G6_MULTIGEN=1 G6_INLINE=1 G6_MVFG=1 G6_NO_LSFG=1 bash native/m3b3/build-m3b3c.sh
 
 # 2. the one-file payload (VARIANT=120 or 60; add TESTER=1 and/or DIAG=1 as needed)
 VARIANT=120 bash native/one/build.sh

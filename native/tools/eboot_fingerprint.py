@@ -26,7 +26,9 @@ REGIONS = [
 ]
 # the cave m2inj and m3b3c write into: past the text's file end, the zero-filled rest of its last page (m4b measured
 # it all zero) - checked separately as "one repeated byte", like ps5fg.c's stub gap check
-CAVE = (0x8f6a000, 0x2000)
+# the two caves we write into, both inside the gaps vi-patch leaves free in the text's last page (it uses parts of
+# 0x8f692e0..0x8f6c000): the launch hook + the world-wait stub, and the SetFlip thread blob
+CAVES = [(0x8f6a600, 0x1280), (0x8f6b8d0, 0x6d8)]
 
 data = open(a.elf, "rb").read()
 phoff, = struct.unpack_from("<Q", data, 0x20)
@@ -34,7 +36,8 @@ phnum, = struct.unpack_from("<H", data, 0x38)
 phs = [struct.unpack_from("<IIQQQQQQ", data, phoff + i * 56) for i in range(phnum)]
 text = next(p for p in phs if p[0] == 1 and p[1] & 1)
 t_off, t_va, t_fsz, t_msz = text[2], text[3], text[5], text[6]
-assert t_va + t_fsz <= CAVE[0] and CAVE[0] + CAVE[1] <= ((t_va + t_msz + 0x3fff) & ~0x3fff), "cave not in the text's last page"
+for CAVE in CAVES:
+    assert t_va + t_fsz <= CAVE[0] and CAVE[0] + CAVE[1] <= ((t_va + t_msz + 0x3fff) & ~0x3fff), "cave not in the text's last page"
 
 def fnv(bs, h=0xcbf29ce484222325):
     for b in bs:
@@ -60,7 +63,8 @@ with open(a.out, "w", newline=NL) as f:
     for va, n, why in REGIONS:
         f.write("    {%#x, %#x}, /* %s */" % (va, n, why) + NL)
     f.write("};" + NL + "#define FP_HASH 0x%016xull" % h + NL)
-    f.write("#define FP_CAVE_VA %#xu" % CAVE[0] + NL + "#define FP_CAVE_LEN %#xu /* must read as one repeated byte */" % CAVE[1] + NL)
+    f.write("static const struct { uint32_t va, len; } FP_CAVES[] = {" + ", ".join("{%#xu, %#xu}" % c for c in CAVES) +
+            "}; /* must read as one repeated byte */" + NL)
     # per-region hashes (one-way, safe to commit): used to say WHICH region differs
     f.write("static const unsigned long long FP_REGION_FNV[] = {" + ", ".join("0x%016xull" % x for x in region_fnv) + "};" + NL)
 

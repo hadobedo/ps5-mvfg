@@ -3,7 +3,8 @@ SECTIONS
     . = 0;
     .text : {
         KEEP(*(.text.sf))
-        . = 0x400;
+        . = ALIGN(16);
+        __thread_entry = .;
         KEEP(*(.text.thread))
         *(.text .text.*)
     }

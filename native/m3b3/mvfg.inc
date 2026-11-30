@@ -531,7 +531,12 @@ static void mvfg_poll(void)
              lsfg_hdr ? "on (/data/ps5-fg-lsfg-hdr: its views read/written as 2_10_10_10, lsfg_hdr.inc)"
                       : "off (HDR selects mvfg by itself)");
     }
+#if G6_NO_LSFG
+    (void)mvfg_flag;
+    const bool want = g_fg_ready; /* this build has no Lossless Scaling: the motion-vector generator always */
+#else
     const bool want = g_fg_ready && (mvfg_flag || (g_fg_hdr && (!g_fg_lsfg_hdr || lsfg_hdr_unavailable())));
+#endif
     g_fg_copy = !g_fg_hdr_voted;
     if (want == g_fg_on)
         return;

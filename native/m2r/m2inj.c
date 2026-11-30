@@ -15,6 +15,7 @@
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
+#include <sys/stat.h>
 #include <sys/sysctl.h>
 #include <sys/user.h>
 
@@ -25,13 +26,16 @@
 #include "reghook_blob.h"
 #include "reg_shared.h"
 #include "fw_profiles.h"
+#ifndef ONE_60
+#define ONE_60 0 /* the one payload sets it: 1 = the Lossless Scaling build, 0 = the motion-vector build */
+#endif
 
 #define TITLE_ID "PPSA38500"
 #define AUTHID_DEBUGGER UINT64_C(0x4800000000010003)
 #define VA_REG_STUB 0x8f678e0u
 #define VA_REG_GOT 0xa3eaa28u
-#define VA_CAVE 0x8f6a000u
-#define VA_CAVE_END 0x8f6c000u
+#define VA_CAVE 0x8f6a600u      /* moved: vi-patch uses parts of 0x8f692e0..0x8f6c000 */
+#define VA_CAVE_END 0x8f6b580u /* cave + 0xf80: one-payload's world-wait stub follows (vi-patch's next block is at 0x8f6b880) */
 #define VA_DATA 0xe7c6000u
 #define VA_EBOOT_END 0xe7c8000u
 #define BUF_BYTES 33423360ULL
@@ -161,12 +165,30 @@ static int wr(pid_t pid, uintptr_t addr, const void *src, size_t n) {
     free(back);
     return ok ? 0 : -1;
 }
-static int set_got(pid_t pid, uintptr_t got, uint64_t value) {
-    int stopped = (kill(pid, SIGSTOP) == 0);
+/* A write into the game's code pages: the bytes around [addr, addr + n) are read from the game first and the write is
+ * made from that copy, so a kernel that copies more than n (seen on a PS5 Pro, 13.60: the payload's own data after
+ * the source buffer landed in the cave gap) only writes back the game's own bytes. */
+static int wr_code(pid_t pid, uintptr_t addr, const void *src, size_t n) {
+    const uintptr_t lo = addr & ~(uintptr_t)0xfff, hi = (addr + n + 0xfff) & ~(uintptr_t)0xfff;
+    uint8_t *page = malloc(hi - lo);
+    if (!page)
+        return -1;
+    int r = -1;
+    if (rd(pid, lo, page, hi - lo) == 0) {
+        memcpy(page + (addr - lo), src, n);
+        r = wr(pid, addr, page + (addr - lo), n);
+    }
+    free(page);
+    return r;
+}
+static int game_stop(pid_t pid) {
+    const int stopped = (kill(pid, SIGSTOP) == 0);
     if (stopped)
         for (int i = 0; i < 50 && proc_stopped(pid) != 1; i++)
             sleep_ms(2);
-    const int r = wr(pid, got, &value, 8);
+    return stopped;
+}
+static void game_cont(pid_t pid, int stopped) {
     if (stopped)
         for (int i = 0; i < 10; i++) {
             kill(pid, SIGCONT);
@@ -174,6 +196,11 @@ static int set_got(pid_t pid, uintptr_t got, uint64_t value) {
             if (proc_stopped(pid) == 0)
                 break;
         }
+}
+static int set_got(pid_t pid, uintptr_t got, uint64_t value) {
+    const int stopped = game_stop(pid);
+    const int r = wr(pid, got, &value, 8);
+    game_cont(pid, stopped);
     return r;
 }
 static uintptr_t lib_sym(pid_t pid, const char *const *libs, int nlibs, const char *sym) {
@@ -188,6 +215,41 @@ static uintptr_t lib_sym(pid_t pid, const char *const *libs, int nlibs, const ch
     return 0;
 }
 
+/* Fails closed: when the console cannot be identified it counts as a PS5 Pro (no tile-heap cut, the PSSR-live copy
+ * refused), never as a base PS5. A Pro cannot run firmware below 10.00 (it shipped with 10.xx), so there a missing
+ * sceKernelHasTrinityMode means a base console. /data/ps5-fg-console-base or -console-pro decides only when it cannot
+ * tell. */
+static int data_flag(const char *path) {
+    struct stat st;
+    return stat(path, &st) == 0;
+}
+#define PRO_FIRST_FW 0x10000000u
+static int console_is_pro(void) {
+    static int cached = -1;
+    if (cached >= 0)
+        return cached;
+    static const char *const libs[] = {"libkernel.sprx", "libkernel_sys.sprx", "libkernel_web.sprx"};
+    const uintptr_t f = lib_sym(getpid(), libs, 3, "sceKernelHasTrinityMode");
+    const uint32_t fw = kernel_get_fw_version() & 0xffff0000u;
+    if (f) {
+        cached = ((int (*)(void))f)() ? 1 : 0;
+        out("console: %s (sceKernelHasTrinityMode)\n", cached ? "PS5 Pro" : "base PS5 / Slim");
+    } else if (fw && fw < PRO_FIRST_FW) {
+        cached = 0;
+        out("console: base PS5 / Slim (firmware %#x is older than any PS5 Pro firmware; no sceKernelHasTrinityMode)\n", fw);
+    } else {
+        /* only here, where detection cannot tell, does a switch decide */
+        const int forced = data_flag("/data/ps5-fg-console-base") ? 0 : data_flag("/data/ps5-fg-console-pro") ? 1 : -1;
+        cached = forced == 0 ? 0 : 1;
+        if (forced == 0 || forced == 1)
+            out("console: %s (/data/ps5-fg-console-%s; no sceKernelHasTrinityMode on firmware %#x)\n",
+                cached ? "PS5 Pro" : "base PS5 / Slim", cached ? "pro" : "base", fw);
+        else
+            out("console: could not tell (no sceKernelHasTrinityMode on firmware %#x): treated as a PS5 Pro, the safe side. "
+                "On a base PS5 / Slim create /data/ps5-fg-console-base\n", fw);
+    }
+    return cached;
+}
 #ifdef M2INJ_VERIFY
 /* the one payload (native/one) defines this: 1 = the game's code is the build these addresses are for */
 int M2INJ_VERIFY(int pid, uintptr_t base);
@@ -306,11 +368,13 @@ static int try_install(pid_t pid, uintptr_t *data_out) {
 #ifdef NO_LATE_ALLOC
     s.late_done = 1; /* control build: hook2 only logs the game's requests, it allocates nothing of ours */
 #endif
-    if (wr(pid, data, &s, sizeof(s)) != 0 || wr(pid, cave, blob, reghook_blob_len) != 0)
+    s.console_pro = (uint64_t)console_is_pro();
+    if (wr(pid, data, &s, sizeof(s)) != 0 || wr_code(pid, cave, blob, reghook_blob_len) != 0)
         return 0;
     if (set_got(pid, got, cave) != 0)
         return 0;
     out("hooked pid %d (installed before/at startup)\n", pid);
+    (void)fdms;
     return 1;
 }
 
@@ -330,7 +394,9 @@ int main(void) {
         out("firmware %#x has no profile in fw_profiles.h (supported: %s): nothing done\nm2inj: done\n", fw, list);
         return 3; /* M2INJ_NO_PROFILE: the one payload explains it */
     }
-    out("firmware %#x -> profile %s%s\n", fw, g_fw->name, g_fw->tested ? "" : " (UNTESTED on this firmware)");
+    out("firmware %#x -> profile %s%s\n", fw, g_fw->name,
+        g_fw == &FW_GENERIC ? " (no row for this firmware: the generic values, UNTESTED)"
+                            : (g_fw->tested ? "" : " (UNTESTED on this firmware)"));
     pid_t hooked = 0;
     uintptr_t data = 0;
     const int forever = m2inj_wait_launch_s < 0;

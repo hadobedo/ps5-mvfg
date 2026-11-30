@@ -5,3 +5,7 @@
 #define main m2inj_main
 int m2inj_main(void);
 #include "m2inj.c"
+
+/* for checks.inc (ps5fg.c): a PS5 Pro, from sceKernelHasTrinityMode in this process */
+int one_console_is_pro(void);
+int one_console_is_pro(void) { return console_is_pro(); }
