@@ -6,7 +6,8 @@ Two files, pick one per session:
 | File | What it does | Game setting |
 |---|---|---|
 | `ps5-fg-tester.elf` | **40 → 120.** Its own frame generation from the game's motion vectors and depth (like FSR 3 / DLSS frame generation). **PS5 Pro and base PS5 / Slim. No Lossless Scaling needed.** | the 40 fps patch loaded, 120 Hz output |
-| `ps5-fg-60-tester.elf` | **30 → 60** with Lossless Scaling's frame generation. | the game's normal 30 fps (no 40 fps patch) |
+| `ps5-fg-tester.elf` at 60 Hz | **30 → 60**, the same motion-vector generation: at 60 Hz output it makes 1 frame per real one instead of 2. **Not tested yet.** | the game's normal 30 fps (no 40 fps patch), 60 Hz output |
+| `ps5-fg-60-tester.elf` | **30 → 60** with Lossless Scaling's frame generation (needs `Lossless.dll`). | the game's normal 30 fps (no 40 fps patch) |
 
 It changes the running game's memory only. Nothing on the console is modified except its own files in `/data`
 (the DLL copy, a few settings folders and its logs, all named `ps5-*`).
@@ -86,8 +87,8 @@ and whether the game was steady.
 
 ## Settings and removal
 
-Settings live in `/data/ps5-mvfg/config.ini` (`config.ini.example` lists every key). Edit it over FTP; most keys
-apply live, while you play. The old `/data/ps5-fg-*` folders still work when a key is not set.
+Settings live in `/data/ps5-mvfg/config.ini`. The payload creates it with the defaults (`config.ini.example`) on its
+first run if it isn't there; an existing file is never changed. Edit it over FTP; most keys apply live, while you play. The old `/data/ps5-fg-*` folders still work when a key is not set.
 
 ```
 python tools/setup_console.py <console-ip> --config            (show the console's settings)

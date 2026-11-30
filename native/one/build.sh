@@ -105,9 +105,13 @@ fi
 # CONTROL=1: a diagnostic - the launch hook and the world wait only: no display buffers of ours (NBUF=0), no late
 # allocation, no module. Tells whether the game survives the hook itself and what it allocates.
 if [ "${CONTROL:-0}" = 1 ]; then OUT="${OUT%.elf}-control.elf"; DEFS="$DEFS -DONE_CONTROL=1 -DNBUF=0 -DNO_LATE_ALLOC=1"; fi
+# the default /data/ps5-mvfg/config.ini, written on the first run when there is none: tester-package/config.ini.example
+CFG_DIR="$HERE/cfg-obj"; mkdir -p "$CFG_DIR"
+cp "$HERE/../../tester-package/config.ini.example" "$CFG_DIR/config.ini.example"
+(cd "$CFG_DIR" && "$LLVM_BIN/ld.lld" -m elf_x86_64 -r -b binary -o config_blob.o config.ini.example)
 rm -f "$HERE/$OUT"
 "$SDK/bin/prospero-clang" -Wall -Wextra -Werror -O2 $DEFS -I"$M2R" -I"$M3" -I"$M2" -o "$HERE/$OUT" \
-  "$HERE/ps5fg.c" "$HERE/part_m2inj.c" "$HERE/part_m3b3c.c" "$VKO" "${DLLO[@]}" \
+  "$HERE/ps5fg.c" "$HERE/part_m2inj.c" "$HERE/part_m3b3c.c" "$VKO" "$CFG_DIR/config_blob.o" "${DLLO[@]}" \
   2>&1 | grep -v 'no version information' || true
 test -s "$HERE/$OUT" || { echo "BUILD FAILED: $OUT"; exit 1; }
 if [ "$TESTER" = 1 ]; then python3 "$HERE/scrub.py" --check "$HERE/$OUT" "$(whoami)" || { rm -f "$HERE/$OUT"; exit 1; }; fi

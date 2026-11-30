@@ -13,6 +13,7 @@
  *   5. m3b3c_main (part_m3b3c.c = m3b3c.c unchanged): load the module into the same pid.
  * Progress: stdout/klog ("ps5-fg:") and /data/ps5-fg-loader.txt.
  */
+#include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
 #include <stdarg.h>
@@ -22,6 +23,7 @@
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
+#include <sys/stat.h>
 #include <sys/sysctl.h>
 #include <sys/user.h>
 
@@ -64,9 +66,9 @@ int m3b3c_main(void);
 #define ONE_NAME_V "30->60, Lossless Scaling (the module of m3b3c.elf 9ee710a7)"
 #else
 #if ONE_NO_LSFG
-#define ONE_NAME_V "40->120, motion-vector frame generation (no Lossless Scaling needed)"
+#define ONE_NAME_V "40->120 at 120 Hz / 30->60 at 60 Hz, motion-vector frame generation (no Lossless Scaling needed)"
 #else
-#define ONE_NAME_V "40->120, motion-vector frame generation"
+#define ONE_NAME_V "40->120 at 120 Hz / 30->60 at 60 Hz, motion-vector frame generation"
 #endif
 #endif
 #if ONE_TESTER
@@ -113,6 +115,29 @@ static void out(const char *fmt, ...) {
         (void)write(fd, line, strlen(line));
         close(fd);
     }
+}
+/* the default settings file (tester-package/config.ini.example, embedded by build.sh), written once when there is none:
+ * the player gets a file to edit without looking for it. An existing file is never touched. */
+extern const char _binary_config_ini_example_start[], _binary_config_ini_example_end[];
+static void write_default_config(void) {
+    struct stat st;
+    if (stat("/data/ps5-mvfg/config.ini", &st) == 0)
+        return;
+    (void)mkdir("/data/ps5-mvfg", 0777);
+    const int fd = open("/data/ps5-mvfg/config.ini", O_WRONLY | O_CREAT | O_EXCL, 0777);
+    if (fd < 0) {
+        out("could not create /data/ps5-mvfg/config.ini (errno %d): running with the default settings\n", errno);
+        return;
+    }
+    const size_t n = (size_t)(_binary_config_ini_example_end - _binary_config_ini_example_start);
+    const ssize_t w = write(fd, _binary_config_ini_example_start, n);
+    close(fd);
+    if (w != (ssize_t)n) {
+        (void)unlink("/data/ps5-mvfg/config.ini");
+        out("could not write /data/ps5-mvfg/config.ini: running with the default settings\n");
+        return;
+    }
+    out("created /data/ps5-mvfg/config.ini with the default settings (edit it to change them; most apply live)\n");
 }
 static void sleep_ms(long ms) {
     struct timespec ts = {ms / 1000, (ms % 1000) * 1000000L};
@@ -357,6 +382,7 @@ int main(void) {
     (void)unlink(LOG_PATH);
     out("ps5-fg: one payload (" ONE_NAME ") - catch the launch, wait for the game world, load frame generation\n");
     raise_rights();
+    write_default_config();
 #if ONE_TESTER && !ONE_NO_LSFG
     if (!tester_dll_ok()) {
         out("ps5-fg: done\n");

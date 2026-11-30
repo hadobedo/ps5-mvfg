@@ -1,5 +1,5 @@
-# /data/ps5-mvfg/config.ini - the frame generation's settings (copy this file there and edit it).
-# Read again whenever it changes: most settings apply live, while you play.
+# /data/ps5-mvfg/config.ini - the frame generation's settings. The payload creates it with these defaults on its first run;
+# edit it there. Read again whenever it changes: most settings apply live, while you play.
 # A key left out keeps its default (or the old /data/ps5-fg-* switch, if you still have one).
 # Values: on/off (or yes/no, true/false, 1/0) or a number. Comments start with # or ;.
 

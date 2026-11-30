@@ -2,7 +2,8 @@
 
 Frame generation injected into a PS5 game on a jailbroken PS5 (base, Slim or Pro): 40 -> 120 fps with its own motion-vector frame
 generation (the game's motion vectors and depth, like FSR 3 / DLSS frame generation), and 30 -> 60 with Lossless
-Scaling's frame generation. Research code.
+Scaling's frame generation. The motion-vector build also does 30 -> 60 when the console outputs 60 Hz (1 generated
+frame per real one; not tested yet). Research code.
 
 **License: GPL-3.0-or-later** (see `LICENSE`). The payload links the GPL-3.0 PS5 Vulkan driver in `driver/`
 (`Copyright (C) 2026 Mihawk-99`), so the whole work is GPL-3.0. **Building: see `BUILD.md`.**
