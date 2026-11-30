@@ -35,7 +35,7 @@ struct fg_push
     uint32_t seq, ntimes;
     float t0, t1, t;
     uint32_t half_, hud_mask, stale; /* stale: bit 0 = no new motion (a menu), bit 1 = this frame starts a camera cut,
-                                      * bit 2 = the snapshot is taken at the upscaler */
+                                      * bit 2 = the snapshot is taken at the upscaler, bit 3 = Menus & pauses BLEND */
     uint32_t rw, rh; /* the live render size, from the motion texture's descriptor */
     float s;         /* FG_OW / rw */
 };
@@ -904,10 +904,17 @@ static bool mvfg_record(VkCommandBuffer cmd, uint64_t seq, uint32_t gens, uint32
     {
         if (g_snap_set < 0 || memcmp(g_snap_key, words[0], 32) != 0 || memcmp(g_snap_key + 8, words[1], 32) != 0)
             mvfg_snap_rebuild(words, pc.rw, pc.rh, pc.s, seq);
-        /* pass 0 leaves the snapshot to the hook while it inserts; the snapshot at the flip comes back when the hook
-         * has not inserted for 8 frames (the hook no longer working, or a menu: no upscaler calls) */
-        if (g_snap_set >= 0 && g_snap_inserted > 0 && seq - g_snap_last_seq < 8)
+        /* pass 0 leaves the snapshot to the hook. Not in a menu either (no new motion): the game's motion target holds
+         * other data there (2026-11-30, base PS5 4.51: 13 of 13 menu blocks snapshotted at the flip had invalid vectors,
+         * mostly finite but over 2048 px), so the ring keeps the last world frame's snapshot and Menus & pauses BLEND
+         * cross-fades (stale bit 3, the resolve) instead of warping. The snapshot at the flip only comes back when new
+         * motion arrives but the hook has not inserted for 8 frames (the hook no longer working). */
+        if (g_snap_set >= 0 && g_snap_inserted > 0 && (new_calls == 0 || seq - g_snap_last_seq < 8))
+        {
             pc.stale |= 4u;
+            if (g_fg_zero_run >= FG_STALE_RUN && !g_fg_stale_on) /* a menu, not one late call */
+                pc.stale |= 8u;
+        }
     }
     fg_dispatch(cmd, 0, g_fg_set_snap, pc, FG_RW, FG_RH); /* frame seq+1's motion + depth into its slot */
     const bool can = g_fg_last_seq == seq - 1 && count >= 1 && !g_fg_res_out && seq >= g_fg_res_settle;
