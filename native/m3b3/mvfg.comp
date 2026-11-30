@@ -11,12 +11,14 @@
 // passes: 0 snap, 1 prep (3x3 nearest-depth dilation; clears), 2 scatter keys (B's texels to time t, 2x2 footprint,
 // atomicMax of depth: the nearest wins), 3 scatter motion (the winners), 4 pyramid down (farthest valid child),
 // 5 pyramid up (holes take the parent), 6 resolve (4K: two bilinear fetches, A-depth visibility, HUD keep),
-// 7 HUD check (one invocation, before the resolves: is the minimap / compass up? -> tags.tag[3]).
+// 7 HUD check (PR #27: one invocation, before the resolves: is the minimap / compass up? -> tags.tag[3]),
+// 8 snap at the game's upscaler.
 #extension GL_EXT_samplerless_texture_functions : require
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
-const uint RW = 2560u, RH = 1440u, RN = RW * RH;
-const float S = 1.5;
+/* the buffers hold up to 2560x1440 with a fixed stride; the live render size and the 4K scale come in the
+ * push constants (pc.rw, pc.rh, pc.s) from the motion texture's own descriptor, so any res_pct works. */
+const uint SW = 2560u, SH = 1440u, SN = SW * SH;
 const float NEAR = 0.05;
 
 layout(push_constant) uniform PC
@@ -27,15 +29,46 @@ layout(push_constant) uniform PC
     float t1;
     float t;     // resolve: this one's time
     uint half_;  // resolve / pyramid: which time (0, 1)
-    uint hud_mask; // resolve: bit 0 = the fixed HUD rectangles are not interpolated (/data/ps5-fg-nohudmask turns it
-                   //   off); bit 1 = the display buffers are 10-bit (HDR output): see px(); bit 3 = copy mode;
-                   //   bit 4 = the boxes are always on (the default; /data/ps5-fg-huddetect clears it), the
-                   //   minimap's with its full rectangle, and pass 7's minimap / compass check is skipped
+    uint hud_mask; // resolve: flag bits, set in mvfg.inc (bit 0 HUD from alpha, 1024 the fixed HUD boxes, 8192 the boxes
+                   //   always on - pass 7's minimap / compass check skipped, 512 10-bit display buffers, ...)
     uint stale;  // snap: bit 0 = the game sent no new motion lately (a menu: its upscaler does not run) -> tag STALE;
                  //       bit 1 = this frame starts a camera cut (the game reset its upscaler's history) -> tag CUT
+    uint rw;     // the live render size (<= SW x SH)
+    uint rh;
+    float s;     // 4K pixels per render pixel (3840 / rw)
+    uint trans;  // resolve: per mille of sampled pixels visible in neither frame that marks a camera transition (0 = off)
 } pc;
+#define RW pc.rw
+#define RH pc.rh
+#define S pc.s
 
 uint slot_of(uint frame) { return frame % 3u; }
+/* HDR output (after Swordpdf/ps5-mvfg PR #8): the game's display buffers are then 2:10:10:10 words, not four bytes.
+ * The frame images stay R8G8B8A8 (the same 32 bits; the driver takes no 10-bit storage image), so the shaders unpack
+ * a pixel themselves. Colours come back as 0..1 in both modes (10-bit value / 1023) and alpha as 0..1 (2-bit / 3), so
+ * every threshold means the same. Which channel is red does not matter: they are only mixed with themselves. A
+ * filtered sample of packed bytes is garbage, so in this mode a bilinear sample is four unpacked texels.
+ * hud_mask bit 512: the game registered its display buffers as a 10-bit pixel format (mvfg.inc mvfg_registered_hdr). */
+bool hdr() { return (pc.hud_mask & 512u) != 0u; }
+vec4 px(vec4 b)
+{
+    if (!hdr())
+        return b;
+    const uvec4 u = uvec4(b * 255.0 + 0.5);
+    const uint w = u.r | (u.g << 8) | (u.b << 16) | (u.a << 24);
+    return vec4(float(w & 1023u), float((w >> 10) & 1023u), float((w >> 20) & 1023u), float(w >> 30) * (1023.0 / 3.0)) / 1023.0;
+}
+/* a colour (0..1) and alpha (0..1) back to the image's four bytes */
+/* HDR output: packed back to 2:10:10:10 by default on every console (hud_mask bit 4096), or written 8-bit for the driver to convert (/data/ps5-fg-hdr8bit,
+ * for diagnosis). */
+vec4 bytes(vec3 c, float a)
+{
+    if (!hdr() || (pc.hud_mask & 4096u) == 0u)
+        return vec4(c, a);
+    const uvec3 v = uvec3(clamp(c * 1023.0 + 0.5, vec3(0.0), vec3(1023.0)));
+    const uint w = v.r | (v.g << 10) | (v.b << 20) | (uint(clamp(a * 3.0 + 0.5, 0.0, 3.0)) << 30);
+    return vec4(float(w & 255u), float((w >> 8) & 255u), float((w >> 16) & 255u), float(w >> 24)) / 255.0;
+}
 /* a slot whose motion is left over from the last world frame (menus, HANDOFF item 53): tagged frame | STALE */
 const uint STALE = 0x80000000u;
 /* a slot whose frame starts a camera cut (HANDOFF item 55): tagged frame | CUT. Only B's tag is tested for it: the motion
@@ -46,18 +79,51 @@ const uint CUT = 0x40000000u;
 layout(set = 0, binding = 0) uniform texture2D motion_tex;
 layout(set = 0, binding = 1) uniform texture2D depth_tex;
 layout(std430, set = 0, binding = 2) writeonly buffer Snap { uvec2 px[]; } snap;
-layout(std430, set = 0, binding = 3) buffer Tags { uint tag[4]; } tags;
+layout(std430, set = 0, binding = 3) buffer Tags { uint tag[32]; } tags;
 void main()
 {
     const uvec2 o = gl_GlobalInvocationID.xy;
     if (o.x >= RW || o.y >= RH)
         return;
+    const uint slot = slot_of(pc.seq + 1u);
+    /* stale bit 2: the snapshot is taken at the game's upscaler instead (PASS 8): only the counters here */
+    if ((pc.stale & 4u) == 0u)
+    {
+        const vec2 mv = texelFetch(motion_tex, ivec2(o), 0).xy;
+        const float d = texelFetch(depth_tex, ivec2(o), 0).x;
+        snap.px[slot * SN + o.y * SW + o.x] = uvec2(packHalf2x16(mv), floatBitsToUint(d));
+    }
+    if (o.x == 0u && o.y == 0u)
+    {
+        if ((pc.stale & 4u) == 0u)
+            tags.tag[slot] = (pc.seq + 1u) | ((pc.stale & 1u) != 0u ? STALE : ((pc.stale & 2u) != 0u ? CUT : 0u));
+        /* this block's transition counters (tag[8 + parity] bad samples, tag[10 + parity] samples) */
+        tags.tag[8u + (pc.seq & 1u)] = 0u;
+        tags.tag[10u + (pc.seq & 1u)] = 0u;
+        tags.tag[16u + (pc.seq & 1u)] = 0u; /* invalid motion samples (NaN / absurd) of THIS block's snapshot,*/
+        tags.tag[18u + (pc.seq & 1u)] = 0u; /* ... out of this many samples (counted by pass 1) */
+    }
+}
+#elif PASS == 8 // ---------------- snap at the upscaler: inserted into the game's DCB right after its apply ----------------
+/* at the flip the motion-vector target can already hold another pass's data (res_pct 50: 2 % NaN, vectors of
+ * 40,000 px - the game reuses its memory between the upscaler and the flip), so the module's apply hook copies this block
+ * into the game's command stream right after the upscaler's own work. Slot = pc.half_ (one block per slot, built ahead);
+ * the frame it is (and its CUT bit) is the word the CPU wrote at tag[12 + slot] just before inserting it. */
+layout(set = 0, binding = 0) uniform texture2D motion_tex;
+layout(set = 0, binding = 1) uniform texture2D depth_tex;
+layout(std430, set = 0, binding = 2) writeonly buffer Snap { uvec2 px[]; } snap;
+layout(std430, set = 0, binding = 3) buffer Tags { uint tag[32]; } tags;
+void main()
+{
+    const uvec2 o = gl_GlobalInvocationID.xy;
+    if (o.x >= RW || o.y >= RH)
+        return;
+    const uint slot = pc.half_;
     const vec2 mv = texelFetch(motion_tex, ivec2(o), 0).xy;
     const float d = texelFetch(depth_tex, ivec2(o), 0).x;
-    const uint slot = slot_of(pc.seq + 1u);
-    snap.px[slot * RN + o.y * RW + o.x] = uvec2(packHalf2x16(mv), floatBitsToUint(d));
+    snap.px[slot * SN + o.y * SW + o.x] = uvec2(packHalf2x16(mv), floatBitsToUint(d));
     if (o.x == 0u && o.y == 0u)
-        tags.tag[slot] = (pc.seq + 1u) | ((pc.stale & 1u) != 0u ? STALE : ((pc.stale & 2u) != 0u ? CUT : 0u));
+        tags.tag[slot] = tags.tag[12u + slot];
 }
 #elif PASS == 1 // ---------------- prep: dilate frame j's motion by nearest depth; clear keys + level 0 ----------------
 layout(std430, set = 0, binding = 0) readonly buffer Snap { uvec2 px[]; } snap;
@@ -65,20 +131,41 @@ layout(set = 0, binding = 1, rgba16f) uniform writeonly image2D dil;
 layout(std430, set = 0, binding = 2) writeonly buffer Keys { uint k[]; } keys;
 layout(set = 0, binding = 3, rgba16f) uniform writeonly image2D lvl0a;
 layout(set = 0, binding = 4, rgba16f) uniform writeonly image2D lvl0b;
+layout(std430, set = 0, binding = 5) buffer Tags { uint tag[32]; } tags;
+bool mv_bad(vec2 m) { return any(isnan(m)) || any(isinf(m)) || dot(m, m) > 2048.0 * 2048.0; }
 void main()
 {
     const ivec2 o = ivec2(gl_GlobalInvocationID.xy);
-    if (o.x >= int(RW) || o.y >= int(RH))
+    if (o.x >= int(SW) || o.y >= int(SH))
         return;
-    const uint base = slot_of(pc.seq) * RN;
+    const uint i = uint(o.y) * SW + uint(o.x);
+    keys.k[i] = 0u;
+    keys.k[SN + i] = 0u;
+    imageStore(lvl0a, o, vec4(0.0));
+    imageStore(lvl0b, o, vec4(0.0));
+    if (o.x >= int(RW) || o.y >= int(RH))
+    {
+        imageStore(dil, o, vec4(0.0)); /* outside the live size: nothing, so the pyramid never picks it */
+        return;
+    }
+    const uint base = slot_of(pc.seq) * SN;
+    /* this block's own snapshot, checked BEFORE anything uses it (pass 6 falls back on this same block) */
+    if ((o.x & 7) == 4 && (o.y & 7) == 4)
+    {
+        atomicAdd(tags.tag[18u + (pc.seq & 1u)], 1u);
+        if (mv_bad(unpackHalf2x16(snap.px[base + uint(o.y) * SW + uint(o.x)].x)))
+            atomicAdd(tags.tag[16u + (pc.seq & 1u)], 1u);
+    }
     float bd = -1.0;
     vec2 bm = vec2(0.0);
     for (int dy = -1; dy <= 1; ++dy)
         for (int dx = -1; dx <= 1; ++dx)
         {
             const ivec2 q = clamp(o + ivec2(dx, dy), ivec2(0), ivec2(RW - 1u, RH - 1u));
-            const uvec2 w = snap.px[base + uint(q.y) * RW + uint(q.x)];
+            const uvec2 w = snap.px[base + uint(q.y) * SW + uint(q.x)];
             const float d = uintBitsToFloat(w.y);
+            if (mv_bad(unpackHalf2x16(w.x)) || isnan(d))
+                continue; /* a stray NaN / absurd vector must not spread */
             if (d > bd)
             {
                 bd = d;
@@ -86,11 +173,6 @@ void main()
             }
         }
     imageStore(dil, o, vec4(bm, max(bd, 0.0), 1.0));
-    const uint i = uint(o.y) * RW + uint(o.x);
-    keys.k[i] = 0u;
-    keys.k[RN + i] = 0u;
-    imageStore(lvl0a, o, vec4(0.0));
-    imageStore(lvl0b, o, vec4(0.0));
 }
 #elif PASS == 2 || PASS == 3 // ---------------- scatter: B's texels to their place at time t ----------------
 layout(set = 0, binding = 0, rgba16f) uniform readonly image2D dil;
@@ -98,20 +180,82 @@ layout(std430, set = 0, binding = 1) buffer Keys { uint k[]; } keys;
 #if PASS == 3
 layout(set = 0, binding = 2, rgba16f) uniform writeonly image2D lvl0a;
 layout(set = 0, binding = 3, rgba16f) uniform writeonly image2D lvl0b;
+layout(set = 0, binding = 4) uniform sampler2D frameA; // frame j-1
+layout(set = 0, binding = 5) uniform sampler2D frameB; // frame j
+#else
+layout(set = 0, binding = 2) uniform sampler2D frameA;
+layout(set = 0, binding = 3) uniform sampler2D frameB;
 #endif
+float luma(vec3 c) { return dot(c, vec3(0.2126, 0.7152, 0.0722)); }
+/* FSR 3's primary priority (ffx_frameinterpolation_game_motion_vector_field.h). A coarse depth factor
+ * (10 bits of 1 - z^(1/3) / (1 + z^(1/3)), z in metres) first, then how well the texel's colour in B matches A's at
+ * the other end of its vector (5 bits of min/max luma; 0 when that end is off screen), then the fine depth (15 bits)
+ * to break ties. Two surfaces at about the same depth landing on one place (a shadow or reflection sliding over the
+ * road, the road under it): the one whose motion is true to the picture wins. Must give pass 2 and 3 the same key. */
+uint colour_key(const ivec2 o, const vec2 mv, const float d, const uint db)
+{
+    const float z = pow(d > 0.0 ? 0.05 / d : 1e5, 0.33);
+    const uint hi = max(1u, uint((1.0 - z / (1.0 + z)) * 1023.0));
+    const vec2 rs = vec2(RW, RH), pa = vec2(o) + 0.5 + mv;
+    uint lo = 0u;
+    if (all(greaterThanEqual(pa, vec2(0.0))) && all(lessThan(pa, rs)))
+    {
+        const vec2 fs = vec2(textureSize(frameA, 0));
+        const ivec2 hi = ivec2(fs) - 1;
+        const float la = 0.001 + luma(px(texelFetch(frameA, clamp(ivec2(pa / rs * fs), ivec2(0), hi), 0)).rgb);
+        const float lb = 0.001 + luma(px(texelFetch(frameB, clamp(ivec2((vec2(o) + 0.5) / rs * fs), ivec2(0), hi), 0)).rgb);
+        lo = uint(round(min(la, lb) / max(la, lb) * 31.0));
+    }
+    return 0x80000000u | (hi << 20) | (lo << 15) | min(db >> 15, 0x7fffu);
+}
 void splat(uint which, vec2 pos, uint key, vec4 v)
 {
-    const ivec2 f = ivec2(floor(pos));
-    for (int j = 0; j < 4; ++j)
+    /* 2x2 around the exact target; at 2x scale (res_pct 50) 3x3 around it, which closes the 2-texel cracks a
+     * stretching field leaves */
+    const bool wide = S > 1.6 && (pc.hud_mask & 64u) == 0u; /* /data/ps5-fg-nowide turns it off */
+    const ivec2 f = wide ? ivec2(floor(pos + 0.5)) - ivec2(1) : ivec2(floor(pos));
+    const int n = wide ? 9 : 4;
+    for (int j = 0; j < n; ++j)
     {
-        const ivec2 q = f + ivec2(j & 1, j >> 1);
+        const ivec2 q = f + (wide ? ivec2(j % 3, j / 3) : ivec2(j & 1, j >> 1));
         if (q.x < 0 || q.y < 0 || q.x >= int(RW) || q.y >= int(RH))
             continue;
-        const uint i = which * RN + uint(q.y) * RW + uint(q.x);
+        const uint i = which * SN + uint(q.y) * SW + uint(q.x);
 #if PASS == 2
         atomicMax(keys.k[i], key);
 #else
         if (keys.k[i] == key)
+        {
+            if (which == 0u)
+                imageStore(lvl0a, q, v);
+            else
+                imageStore(lvl0b, q, v);
+        }
+#endif
+    }
+}
+/* (FSR 3's secondary vectors, ffx_frameinterpolation_game_motion_vector_field.h) behind its landing point,
+ * back along its own motion towards where it is in B, each texel also writes its vector at a SECONDARY priority that
+ * prefers the FARTHER surface. A moving object's wake (the background it uncovers by time t - around the player when
+ * the camera orbits) then gets the background's own vector instead of a hole and a coarse pyramid guess. Primary keys
+ * have bit 31 set, so any primary beats any secondary; 0 is still "nothing landed". */
+void trail(uint which, vec2 land, vec2 back, uint key2, vec4 v)
+{
+    const float len = length(back);
+    if (len < 1.0)
+        return;
+    const int steps = min(8, int(len));
+    const vec2 stepv = back / float(steps);
+    for (int s = 1; s <= steps; ++s)
+    {
+        const ivec2 q = ivec2(floor(land + stepv * float(s)));
+        if (q.x < 0 || q.y < 0 || q.x >= int(RW) || q.y >= int(RH))
+            break;
+        const uint i = which * SN + uint(q.y) * SW + uint(q.x);
+#if PASS == 2
+        atomicMax(keys.k[i], key2);
+#else
+        if (keys.k[i] == key2)
         {
             if (which == 0u)
                 imageStore(lvl0a, q, v);
@@ -127,11 +271,31 @@ void main()
     if (o.x >= int(RW) || o.y >= int(RH))
         return;
     const vec4 v = imageLoad(dil, o);
-    const uint key = floatBitsToUint(max(v.z, 0.0)) + 1u; // reversed-Z: larger = nearer; +1 so the sky (0) still counts
+    const uint db = min(floatBitsToUint(max(v.z, 0.0)), 0x3f800000u); // reversed-Z: larger = nearer
+    const uint key = colour_key(o, v.xy, v.z, db); // primary: FSR 3's depth + colour-consistency priority
+    const uint key2 = ((0x3f800000u - db) >> 1) + 1u;                  // secondary: the farthest wins
     const vec4 w = vec4(v.xy, v.z, 1.0);
-    splat(0u, vec2(o) + (1.0 - pc.t0) * v.xy, key, w);
+    /* trails only at a motion edge (a neighbour 2 texels along the motion moves > 2 px differently): that is where a
+     * moving silhouette uncovers something; elsewhere they cost and change nothing (after run 27 fps) */
+    bool edge = false;
+    if ((pc.hud_mask & 8u) == 0u && dot(v.xy, v.xy) > 1.0)
+    {
+        const ivec2 d = ivec2(round(normalize(v.xy) * 2.0));
+        const ivec2 lim = ivec2(RW - 1u, RH - 1u);
+        const vec2 n1 = imageLoad(dil, clamp(o + d, ivec2(0), lim)).xy, n2 = imageLoad(dil, clamp(o - d, ivec2(0), lim)).xy;
+        edge = max(length(v.xy - n1), length(v.xy - n2)) > 2.0;
+    }
+    const vec2 l0 = vec2(o) + (1.0 - pc.t0) * v.xy;
+    splat(0u, l0, key, w);
+    if (edge)
+        trail(0u, l0, vec2(o) + 0.5 - l0, key2, w);
     if (pc.ntimes > 1u)
-        splat(1u, vec2(o) + (1.0 - pc.t1) * v.xy, key, w);
+    {
+        const vec2 l1 = vec2(o) + (1.0 - pc.t1) * v.xy;
+        splat(1u, l1, key, w);
+        if (edge)
+            trail(1u, l1, vec2(o) + 0.5 - l1, key2, w);
+    }
 }
 #elif PASS == 4 // ---------------- pyramid down: each cell = its farthest valid child ----------------
 layout(set = 0, binding = 0, rgba16f) uniform readonly image2D src;
@@ -179,33 +343,50 @@ layout(set = 0, binding = 1) uniform sampler2D frameB; // frame j   (t = 1)
 layout(set = 0, binding = 2, rgba16f) uniform readonly image2D lvl0; // motion at time t, holes filled
 layout(std430, set = 0, binding = 3) readonly buffer Keys { uint k[]; } keys;
 layout(std430, set = 0, binding = 4) readonly buffer Snap { uvec2 px[]; } snap;
-#if PASS == 7
-layout(std430, set = 0, binding = 5) buffer Tags { uint tag[4]; } tags;
-#else
-layout(std430, set = 0, binding = 5) readonly buffer Tags { uint tag[4]; } tags;
-#endif
+layout(std430, set = 0, binding = 5) buffer Tags { uint tag[32]; } tags;
 layout(set = 0, binding = 6, rgba8) uniform writeonly image2D outImg;
+layout(set = 0, binding = 7, rgba16f) uniform readonly image2D dil; // frame j's own motion (dilated) + depth
 float metres(float d) { return d > 0.0 ? NEAR / d : 1e5; }
-/* HDR output: the game's display buffers are then 2:10:10:10 packed words, not four bytes. The frame images stay
- * R8G8B8A8 (the same 32 bits a pixel; the driver takes no 10-bit storage image), so the shader unpacks them itself:
- * the four bytes back into the word, its three 10-bit channels, the 2-bit alpha. Colours are kept in "8-bit units"
- * (0..255, the 10-bit value / 4) so every threshold below means the same in both modes. Which channel is red does not
- * matter: they are only mixed with themselves. A filtered sample of packed bytes would be garbage, so in this mode
- * the bilinear sample is four unpacked texels. */
-bool hdr() { return (pc.hud_mask & 2u) != 0u; }
-vec4 px(vec4 b)
+/* FSR 3's disocclusion test (ffx_frameinterpolation_disocclusion_mask.h, ComputeDepthClip), against the
+ * real depth of one snapshotted frame. The 4 render texels around q vote by bilinear weight; a texel nearer than the
+ * point by more than Ksep * Kfov * |render size| * min depth hides it. Returns the hidden share (0 = visible).
+ * Kfov = |corner| / |centre| of the view frustum; the game's FOV is not known here, 1.38 is ~50 deg vertical at 16:9.
+ * far: every voting texel shows something much farther (the point was not there either; kept from polish round 1). */
+float fsr_clip(const uint slot, const vec2 q, const float zP, out bool far)
 {
-    if (!hdr())
-        return b * 255.0;
-    const uvec4 u = uvec4(b * 255.0 + 0.5);
-    const uint w = u.r | (u.g << 8) | (u.b << 16) | (u.a << 24);
-    return vec4(float(w & 1023u), float((w >> 10) & 1023u), float((w >> 20) & 1023u), float(w >> 30) * 4.0) * 0.25;
+    const vec2 rp = q / S - 0.5;
+    const ivec2 b = ivec2(floor(rp));
+    const vec2 f = rp - vec2(b);
+    const float sepk = 1.37e-5 * 1.38 * length(vec2(RW, RH));
+    float agree = 0.0, wsum = 0.0;
+    uint n = 0u, nfar = 0u;
+    for (int i = 0; i < 4; i++)
+    {
+        const ivec2 o = ivec2(i & 1, i >> 1), t = b + o;
+        if (t.x < 0 || t.y < 0 || t.x >= int(RW) || t.y >= int(RH))
+            continue;
+        const float w = (o.x == 1 ? f.x : 1.0 - f.x) * (o.y == 1 ? f.y : 1.0 - f.y);
+        if (w <= 1e-3)
+            continue;
+        const float zs = metres(uintBitsToFloat(snap.px[slot * SN + uint(t.y) * SW + uint(t.x)].y));
+        n++;
+        if (zs > zP * 1.3 + 1.0)
+            nfar++;
+        const float diff = zP - zs; /* > 0: the texel is nearer than the point */
+        if (diff > 0.0)
+        {
+            agree += sepk * min(zP, zs) >= diff ? w : 0.0;
+            wsum += w;
+        }
+    }
+    far = n != 0u && nfar == n;
+    return wsum > 0.0 ? clamp(1.0 - agree / wsum, 0.0, 1.0) : 0.0;
 }
 vec4 fetch(sampler2D s, ivec2 q) { return px(texelFetch(s, q, 0)); }
 vec4 bilinear(sampler2D s, vec2 q, vec2 fsz)
 {
     if (!hdr())
-        return textureLod(s, q / fsz, 0.0) * 255.0;
+        return textureLod(s, q / fsz, 0.0);
     const vec2 g = q - 0.5;
     const ivec2 i = ivec2(floor(g));
     const vec2 f = g - vec2(i);
@@ -214,43 +395,34 @@ vec4 bilinear(sampler2D s, vec2 q, vec2 fsz)
     const vec4 c01 = fetch(s, clamp(i + ivec2(0, 1), ivec2(0), hi)), c11 = fetch(s, clamp(i + ivec2(1, 1), ivec2(0), hi));
     return mix(mix(c00, c10, f.x), mix(c01, c11, f.x), f.y);
 }
-/* a colour in 8-bit units (alpha: the display's own, 0..255 or 0..3) back to the image's four bytes. With 10-bit
- * display buffers the output is packed back to 2:10:10:10: our display buffers are presented as the game's 10-bit
- * format, nothing converts them. This is the resolve every released 120 build ran (v0.1, v0.2 and the owner's verified
- * HDR session on the Pro 13.00); an 8-bit write here never ran on a console until a contributor tried it on a base PS5
- * (acid-washed picture). */
-vec4 bytes(vec3 c, float a)
+bool depth_visible(const uint slot, const vec2 q, const float zP)
 {
-    if (!hdr())
-        return vec4(c, a) / 255.0;
-    const uvec3 v = uvec3(clamp(c * 4.0 + 0.5, vec3(0.0), vec3(1023.0)));
-    const uint w = v.r | (v.g << 10) | (v.b << 20) | (uint(clamp(a + 0.5, 0.0, 3.0)) << 30);
-    return vec4(float(w & 255u), float((w >> 8) & 255u), float((w >> 16) & 255u), float(w >> 24)) / 255.0;
+    bool far;
+    const float c = fsr_clip(slot, q, zP, far);
+    return c < 0.5 && !far;
 }
-/* Is the HUD overlay up? (owner 2026-11-29: with the HUD hidden - dynamic minimap, compass off - the fixed boxes kept
- * the scene under them at the game's own rate, a juddering box while turning.) 4K places from 13.60 HDR screenshots
- * 20261129_141953 / _142009 (minimap up / faded) and _142419 / _142452 (compass on / off).
- * The minimap panel (x 64..667, y 1767..2104, corners of radius ~30) is opaque to the scene (regressing its pixels on
- * the no-map shot's: slope 0.00-0.01) with a 3-pixel light rim: 16 points on its top edge (row 1769), 10 on its left
- * (column 65), a light neutral grey (lowest channel 113-120, the channels within 6) brighter than the panel just
- * inside it (6 pixels in: +1..+16 on the screenshot's map, 21 of the 26 points at least +4). A rim point votes when it
- * is that grey in B, that much brighter than its inside, and unchanged from A to B. That alone also passed on plain
- * grey sidewalks (owner 2026-11-29: the box came on running over some, which barely change from frame to frame, the
- * grey test was for dark asphalt at night), so the scene just outside each point (11 pixels out) must be seen moving
- * too: rim still while the world around it moves = up; few rim votes = down; anything else (a still or plain scene)
- * keeps the last answer. */
+/* (PR #27, thenayr) Is the HUD overlay up? (owner 2026-11-29: with the HUD hidden - dynamic minimap, compass off - the
+ * fixed boxes kept the scene under them at the game's own rate, a juddering box while turning.) 4K places from 13.60 HDR
+ * screenshots 20261129_141953 / _142009 (minimap up / faded) and _142419 / _142452 (compass on / off).
+ * The minimap panel (x 64..667, y 1767..2104, corners of radius ~30) is opaque to the scene with a 3-pixel light rim:
+ * 16 points on its top edge (row 1769), 10 on its left (column 65), a light neutral grey (lowest channel 113-120, the
+ * channels within 6) brighter than the panel just inside it. A rim point votes when it is that grey in B, that much
+ * brighter than its inside, and unchanged from A to B; the scene just outside each point (11 pixels out) must be seen
+ * moving too: rim still while the world around it moves = up; few rim votes = down; anything else keeps the last
+ * answer. The thresholds are in 8-bit units: u8() scales this file's 0..1 colours. */
+vec3 u8(sampler2D s, ivec2 q) { return fetch(s, q).rgb * 255.0; }
 bool rim_px(ivec2 q, ivec2 in_)
 {
-    const vec3 a = fetch(frameA, q).rgb, b = fetch(frameB, q).rgb;
+    const vec3 a = u8(frameA, q), b = u8(frameB, q);
     const vec3 d = abs(a - b);
     const float lo = min(b.r, min(b.g, b.b)), hi = max(b.r, max(b.g, b.b));
-    const vec3 i = fetch(frameB, in_).rgb;
+    const vec3 i = u8(frameB, in_);
     return max(d.r, max(d.g, d.b)) < 6.0 && lo > 80.0 && hi - lo < 12.0 &&
            (b.r + b.g + b.b) - (i.r + i.g + i.b) >= 12.0;
 }
 bool moving_px(ivec2 q)
 {
-    const vec3 d = abs(fetch(frameA, q).rgb - fetch(frameB, q).rgb);
+    const vec3 d = abs(u8(frameA, q) - u8(frameB, q));
     return max(d.r, max(d.g, d.b)) >= 6.0;
 }
 /* on the minimap panel's rounded rectangle, grown by `grow` pixels */
@@ -258,12 +430,9 @@ bool on_minimap(vec2 q, float grow)
 {
     return distance(q, clamp(q, vec2(94.0, 1797.0), vec2(638.0, 2075.0))) <= 30.5 + grow;
 }
-/* The compass bar itself is see-through (the sky 15 units darker), but its centre marker is opaque: a black ring
- * (radius 16-19 around 1920,70, 2-3 pixels thick) filled with flat grey (72-74). Up = in A or B, each of four radii
- * (left, right, down, up) crossing something black (lowest of six points at radius 15-20 below 12) and the fill's
- * four points one flat grey clearly brighter - a signature no scene draws there. A radius scan, not single ring
- * points (owner 2026-11-29: the compass box never came on with single points, a pixel off the ring reads 74-123).
- * Fill points off the arrow inside, in case it turns. */
+/* The compass bar is see-through, but its centre marker is opaque: a black ring (radius 16-19 around 1920,70) filled
+ * with flat grey (72-74). Up = in A or B, each of four radii crossing something black and the fill's four points one
+ * flat grey clearly brighter. */
 const ivec2 DIRS[4] = ivec2[4](ivec2(-1, 0), ivec2(1, 0), ivec2(0, 1), ivec2(0, -1));
 const ivec2 FILL[4] = ivec2[4](ivec2(1908, 70), ivec2(1932, 70), ivec2(1920, 84), ivec2(1920, 56));
 bool compass_in(sampler2D s)
@@ -274,22 +443,20 @@ bool compass_in(sampler2D s)
         float dark = 1e9;
         for (int i = 15; i <= 20; ++i)
         {
-            const vec3 v = fetch(s, ivec2(1920, 70) + DIRS[d] * i).rgb;
+            const vec3 v = u8(s, ivec2(1920, 70) + DIRS[d] * i);
             dark = min(dark, max(v.r, max(v.g, v.b)));
         }
         rmax = max(rmax, dark);
-        const vec3 f = fetch(s, FILL[d]).rgb;
+        const vec3 f = u8(s, FILL[d]);
         flo = min(flo, min(f.r, min(f.g, f.b)));
         fhi = max(fhi, max(f.r, max(f.g, f.b)));
     }
     return rmax < 12.0 && flo > rmax + 25.0 && fhi - flo < 12.0;
 }
-/* Both answers are the same for the whole frame, so pass 7 works them out once per block, in one invocation (~110
- * fetches), and leaves them in tags.tag[3] for both resolves: (block << 2) | HUD_MAP | HUD_COMPASS. Owner 2026-11-29:
- * every pixel near the boxes testing all the points itself stuttered the game; sharing the work through workgroup
- * shared memory instead left the boxes always on, then randomly on / the compass box never, in the game (shared memory
- * there did not behave as the offline checks of these tests on the screenshots said it should). */
+/* Both answers are the same for the whole frame, so pass 7 works them out once per block, in one invocation, and
+ * leaves them in tags.tag[3] for both resolves: (block << 2) | HUD_MAP | HUD_COMPASS. */
 const uint HUD_MAP = 1u, HUD_COMPASS = 2u;
+const uint BOXES = 1024u, BOXES_ALWAYS = 8192u;
 #if PASS == 7
 void main()
 {
@@ -317,44 +484,75 @@ void main()
 #else
 void main()
 {
-    /* pass 7's answer for this block (another block's, or none: no boxes). Bit 4 (the default): the boxes always on,
-     * as before the check - in a console test the check missed the minimap in SDR and the minimap was warped */
+    /* pass 7's answer for this block (another block's, or none: no boxes). BOXES_ALWAYS: the boxes always on, as
+     * before the check (a fallback for HUD layouts or picture settings the check misses) */
     const uint hud = tags.tag[3];
-    const bool always = (pc.hud_mask & 17u) == 17u;
-    const bool fresh = (pc.hud_mask & 1u) != 0u && (hud >> 2) == (pc.seq & 0x3fffffffu);
+    const bool always = (pc.hud_mask & (BOXES | BOXES_ALWAYS)) == (BOXES | BOXES_ALWAYS);
+    const bool fresh = (pc.hud_mask & BOXES) != 0u && (hud >> 2) == (pc.seq & 0x3fffffffu);
     const bool map_up = always || (fresh && (hud & HUD_MAP) != 0u);
     const bool compass_up = always || (fresh && (hud & HUD_COMPASS) != 0u);
     const ivec2 p = ivec2(gl_GlobalInvocationID.xy);
     const ivec2 osz = imageSize(outImg);
     if (p.x >= osz.x || p.y >= osz.y)
         return;
-    /* copy mode (bit 3): generation is off, but our display buffers are still presented - keep them valid by writing
-     * the real frame through. Never leave one holding an old generated frame. */
-    if ((pc.hud_mask & 8u) != 0u)
-    {
-        imageStore(outImg, p, texelFetch(frameB, p, 0));
-        return;
-    }
     /* a menu (owner 2026-11-28: the bottom-right button hints ghosted): the game stops calling its upscaler, so the
      * motion is the last world frame's and would drag the menu's text along it. A or B without world motion (in the
      * menu, entering it, leaving it): the nearer real frame, like the HUD rectangles. */
     if (tags.tag[slot_of(pc.seq)] == (pc.seq | STALE) || tags.tag[slot_of(pc.seq - 1u)] == ((pc.seq - 1u) | STALE) ||
         tags.tag[slot_of(pc.seq)] == (pc.seq | CUT))
     {
-        imageStore(outImg, p, pc.t < 0.5 ? texelFetch(frameA, p, 0) : texelFetch(frameB, p, 0));
+        imageStore(outImg, p, bytes((pc.t < 0.5 ? fetch(frameA, p) : fetch(frameB, p)).rgb, fetch(frameB, p).a));
         return;
     }
     if (tags.tag[slot_of(pc.seq)] != pc.seq)
     {
         /* frame j's motion was never snapshotted (its block did not run): show frame j rather than guess */
-        imageStore(outImg, p, texelFetch(frameB, p, 0));
+        imageStore(outImg, p, bytes(fetch(frameB, p).rgb, fetch(frameB, p).a));
         return;
     }
     const vec2 fsz = vec2(textureSize(frameA, 0));
     const ivec2 r = clamp(ivec2(vec2(p) / S), ivec2(0), ivec2(RW - 1u, RH - 1u));
-    const vec4 v = imageLoad(lvl0, r);
+    vec4 v = imageLoad(lvl0, r);
+    const bool hole0 = keys.k[pc.half_ * SN + uint(r.y) * SW + uint(r.x)] == 0u;
+    bool crack = false;
+    /* the screen edge. A hole whose B source would be off screen is the road scrolling out (bottom strip):
+     * by time t it has left B, so no B texel landed and the pyramid gave it a far neighbour's (too small, or the car's)
+     * motion. B's own motion at that texel is the surface's, and A shows it there. */
+    if (hole0)
+    {
+        const vec4 own = imageLoad(dil, r);
+        const vec2 src = vec2(r) + 0.5 - (1.0 - pc.t) * own.xy;
+        if (src.x < 0.0 || src.y < 0.0 || src.x >= float(RW) || src.y >= float(RH))
+            v = vec4(own.xyz, 1.0);
+        else if ((pc.hud_mask & 32u) == 0u) /* /data/ps5-fg-nocrack turns it off */
+        {
+            /* a crack, not an uncovered area. A stretching motion field (the camera orbiting, e.g. getting
+             * into a vehicle) leaves thin gaps between B's splats; at 2x scale (res_pct 50) each is 2x2 screen pixels
+             * and the pyramid gives it a coarse vector -> noise. With 2+ of its 4 neighbours covered it takes the
+             * nearest of them and counts as covered. */
+            int got = 0;
+            vec4 best = vec4(0.0);
+            for (int j = 0; j < 4; ++j)
+            {
+                const ivec2 q = clamp(r + ivec2(j == 0 ? -1 : (j == 1 ? 1 : 0), j == 2 ? -1 : (j == 3 ? 1 : 0)), ivec2(0),
+                                      ivec2(RW - 1u, RH - 1u));
+                if (keys.k[pc.half_ * SN + uint(q.y) * SW + uint(q.x)] != 0u)
+                {
+                    const vec4 nv = imageLoad(lvl0, q);
+                    if (got == 0 || nv.z > best.z)
+                        best = nv;
+                    got++;
+                }
+            }
+            if (got >= 2)
+            {
+                v = best;
+                crack = true;
+            }
+        }
+    }
+    const bool hole = hole0 && !crack;
     const vec2 m = v.xy * S;
-    const bool hole = keys.k[pc.half_ * RN + uint(r.y) * RW + uint(r.x)] == 0u;
     const vec2 c = vec2(p) + 0.5;
     const vec2 qA = c + pc.t * m;
     const vec2 qB = c - (1.0 - pc.t) * m;
@@ -368,19 +566,49 @@ void main()
     if (visA && (tags.tag[slot_of(prev)] & ~CUT) == prev)
     {
         /* is the point hidden in A by something nearer? (frame j-1's depth, snapshotted two blocks ago) */
-        const ivec2 ra = clamp(ivec2(qA / S), ivec2(0), ivec2(RW - 1u, RH - 1u));
-        const float dA = uintBitsToFloat(snap.px[slot_of(prev) * RN + uint(ra.y) * RW + uint(ra.x)].y);
-        /* polish round 1 (HANDOFF item 52): tighter (a car's bumper is only ~7 % nearer than the road just behind
-         * it: 0.9 / 0.15 m let it through) and two-sided (A showing something much FARTHER than the point there
-         * means the point was not there). Offline: deck frame 2851 error 17.28 -> 16.70, driving unchanged. */
-        const float zA = metres(dA), zP = metres(v.z);
-        visA = zA > zP * 0.97 - 0.05 && zA < zP * 1.3 + 1.0;
+        visA = depth_visible(slot_of(prev), qA, metres(v.z));
     }
     bool visB = !hole && inB;
-    /* the world next to the minimap (owner 2026-11-29 videos: white speckles, then a second panel offset down-left,
-     * along its edges once the box shrank to the panel): a warped sample that lands on the panel carries the panel's
-     * colours, so it gets no weight even when the other sample is a hole or hidden; when both land there, the nearer
-     * real frame below. Two pixels grown for the bilinear footprint. */
+    /* a trail (secondary) texel: its vector is a neighbour's, so B must show that surface at qB too */
+    const uint kr = keys.k[pc.half_ * SN + uint(r.y) * SW + uint(r.x)];
+    if (visB && !crack && kr != 0u && (kr & 0x80000000u) == 0u && (tags.tag[slot_of(pc.seq)] & ~CUT) == pc.seq)
+    {
+        visB = depth_visible(slot_of(pc.seq), qB, metres(v.z));
+    }
+    /* camera transitions the game does not flag as a cut (getting into a vehicle: the camera swings round
+     * smoothly, so the game keeps its upscaler history). Every 16th pixel each way counts whether it is visible in
+     * neither real frame; when the previous block's share was over pc.trans per mille, show the nearer real frame. */
+    if ((p.x & 15) == 8 && (p.y & 15) == 8)
+    {
+        atomicAdd(tags.tag[10u + (pc.seq & 1u)], 1u);
+        if (!visA && !visB)
+            atomicAdd(tags.tag[8u + (pc.seq & 1u)], 1u);
+    }
+    {
+        /* more than 1 % of THIS block's motion samples invalid (pass 1 counted them): real frames, not noise */
+        const uint ib = tags.tag[16u + (pc.seq & 1u)], inn = tags.tag[18u + (pc.seq & 1u)];
+        if (inn != 0u && inn != 0xffffffffu && ib != 0xffffffffu && ib * 100u > inn)
+        {
+            const vec4 near1 = pc.t < 0.5 ? fetch(frameA, p) : fetch(frameB, p);
+            imageStore(outImg, p, bytes(near1.rgb, fetch(frameB, p).a));
+            return;
+        }
+    }
+    if (pc.trans != 0u)
+    {
+        const uint pb = tags.tag[8u + ((pc.seq - 1u) & 1u)], pn = tags.tag[10u + ((pc.seq - 1u) & 1u)];
+        if (pn != 0u && pn != 0xffffffffu && pb * 1000u > pn * pc.trans)
+        {
+            const vec4 near0 = pc.t < 0.5 ? fetch(frameA, p) : fetch(frameB, p);
+            imageStore(outImg, p, bytes(near0.rgb, fetch(frameB, p).a));
+            return;
+        }
+    }
+    /* visible in neither: the nearer real frame (a 50/50 blend of two different pictures is the ghost behind
+     * cars); hud_mask bit 1 (/data/ps5-fg-blendfallback) = the old blend */
+    /* (PR #27) the world next to the minimap: a warped sample that lands on the panel carries the panel's colours, so
+     * it gets no weight even when the other sample is a hole or hidden; when both land there, the nearer real frame
+     * below. Two pixels grown for the bilinear footprint. */
     bool panelA = false, panelB = false;
     if (map_up && (on_minimap(qA, 2.0) || on_minimap(qB, 2.0)))
     {
@@ -389,16 +617,21 @@ void main()
         visA = visA && !panelA;
         visB = visB && !panelB;
     }
-    float wA = (visA && visB) ? 1.0 - pc.t : (visA ? 1.0 : (visB ? 0.0 : 1.0 - pc.t));
+    const float wNone = (pc.hud_mask & 2u) != 0u ? 1.0 - pc.t : (pc.t < 0.5 ? 1.0 : 0.0);
+    float wA = (visA && visB) ? 1.0 - pc.t : (visA ? 1.0 : (visB ? 0.0 : wNone));
     if (panelA != panelB)
         wA = panelA ? 0.0 : 1.0;
     vec4 o = cA * wA + cB * (1.0 - wA);
+    int dbg = 0; /*debug view: which branch decided this pixel */
     /* the HUD: the same at the same place in A and B while the scene moves under it -> keep it in place */
     const vec4 a0 = fetch(frameA, p), b0 = fetch(frameB, p);
     const vec3 dd = abs(a0.rgb - b0.rgb);
-    const float du = max(dd.r, max(dd.g, dd.b));
+    const float du = max(dd.r, max(dd.g, dd.b)) * 255.0;
     if (du < 3.0 && length(m) > 2.0)
+    {
         o = (a0 + b0) * 0.5;
+        dbg = 1;
+    }
     /* overlays the game's vectors do not describe (the minimap's moving map, owner 2026-11-28; HUD markers): where
      * both warped samples are valid but clearly disagree while the same place barely changed, the same place wins.
      * Strict on purpose: offline (mvfg_proto.py --consistency 2) it fires on 2-3.5 % of world pixels and lowers the
@@ -406,26 +639,96 @@ void main()
     else if (visA && visB)
     {
         const vec3 dwv = abs(cA.rgb - cB.rgb);
-        const float dw = max(dwv.r, max(dwv.g, dwv.b));
-        if (du < 0.25 * dw && du < 24.0 && dw > 48.0)
+        const float dw = max(dwv.r, max(dwv.g, dwv.b)) * 255.0;
+        /* (FSR 3's optical-flow fallback, with "no motion" as the flow) the car's shadow, tyre spray and
+         * exhaust stay at the same place on screen while the vector there is the road's. Where the same place agrees
+         * clearly better than the warped pair, cross-fade in place. hud_mask bit 2 (/data/ps5-fg-nozerofb) = the
+         * author's strict rule. */
+        const bool zero = (pc.hud_mask & 4u) == 0u ? (du < 0.6 * dw && dw > 16.0)
+                                                   : (du < 0.25 * dw && du < 24.0 && dw > 48.0);
+        if (zero)
+        {
             o = a0 * (1.0 - pc.t) + b0 * pc.t;
+            dbg = 2;
+        }
     }
     if (panelA && panelB)
         o = pc.t < 0.5 ? a0 : b0;
-    /* the HUD's fixed overlays, never interpolated while they are up (owner 2026-11-28: the minimap still ghosted
-     * looking left/right - its map moves, so no per-pixel rule can tell it from the world): the nearer real frame, so
-     * the map updates at the game's own rate, sharp. The minimap box is its panel's own rounded rectangle (owner
-     * 2026-11-29: the old 40..720 x 1720..2150 box showed the juddering scene in a strip around the panel); the blips
-     * on its rim stick out of it and get the per-pixel rules above. The compass box (top centre) from
-     * capture-20261128-183039 and calib-20261128-182035: its bar is see-through, so it covers the letters and blips. */
-    if ((pc.hud_mask & 1u) != 0u)
+    /* the HUD, from the frame itself (2026-11-29, calib capture 18680..18684 on a base PS5): the game's UI
+     * pass writes alpha 1.0 for every HUD pixel, while the scene's alpha is its luma rounded to 2 bits, so a scene
+     * pixel only reaches 1.0 when it is bright (luma >= ~0.84). HUD = alpha 1.0 but not bright, in either real frame,
+     * widened by 2 px for its anti-aliased edge. No fixed rectangles: it follows the HUD and is empty when it is hidden.
+     * Those pixels come from the nearer real frame, so the see-through minimap updates at the game's rate, sharp. */
+    /* HDR output: the 2-bit alpha is 3 for every pixel (PR #8's dump; on screen 2026-11-29 the whole picture was taken
+     * for HUD and showed real frames only), so it says nothing about the HUD there: only the static rule above */
+    if ((pc.hud_mask & 1u) != 0u && !hdr())
     {
-        /* always on: the full rectangle, so the icons on the panel's rim stay in it (the panel's own shape cut them
-         * in half: the outside half was warped with the world) */
+        /* sure HUD: alpha 1.0 and not bright (the scene only reaches alpha 1.0 when bright), in either frame, +-2 px */
+        bool hud = false;
+        for (int dy = -2; dy <= 2 && !hud; dy += 2)
+            for (int dx = -2; dx <= 2 && !hud; dx += 2)
+            {
+                const ivec2 q = clamp(p + ivec2(dx, dy), ivec2(0), ivec2(osz) - 1);
+                const vec4 ha = fetch(frameA, q), hb = fetch(frameB, q);
+                const float la = dot(ha.rgb, vec3(0.299, 0.587, 0.114)), lb = dot(hb.rgb, vec3(0.299, 0.587, 0.114));
+                hud = (ha.a > 0.996 && la < 0.78) || (hb.a > 0.996 && lb < 0.78);
+            }
+        /* a BRIGHT alpha-1.0 pixel (a light minimap in daylight) is HUD when sure HUD is near it (8
+         * directions at 4, 8 and 14 px); bright sky away from the HUD stays interpolated */
+        if (!hud && (a0.a > 0.996 || b0.a > 0.996))
+        {
+            for (int ring = 0; ring < 3 && !hud; ++ring)
+            {
+                const int rr = ring == 0 ? 4 : (ring == 1 ? 8 : 14);
+                for (int d = 0; d < 8 && !hud; ++d)
+                {
+                    const ivec2 dir = ivec2(d == 0 || d == 1 || d == 7 ? 1 : (d == 3 || d == 4 || d == 5 ? -1 : 0),
+                                            d == 1 || d == 2 || d == 3 ? 1 : (d == 5 || d == 6 || d == 7 ? -1 : 0));
+                    const ivec2 q = clamp(p + dir * rr, ivec2(0), ivec2(osz) - 1);
+                    const vec4 ha = fetch(frameA, q), hb = fetch(frameB, q);
+                    const float la = dot(ha.rgb, vec3(0.299, 0.587, 0.114)), lb = dot(hb.rgb, vec3(0.299, 0.587, 0.114));
+                    hud = (ha.a > 0.996 && la < 0.78) || (hb.a > 0.996 && lb < 0.78);
+                }
+            }
+        }
+        if (hud)
+        {
+            o = pc.t < 0.5 ? a0 : b0;
+            dbg = 3;
+        }
+    }
+    /* the HUD boxes (hud_mask BOXES, the menu's HUD edges): the minimap panel and the compass box from the nearer real frame while pass 7
+     * sees them up (PR #27) - for consoles where the alpha rule misses part of the minimap, and for HDR (no alpha rule
+     * there). The minimap box is the panel's own rounded rectangle; the compass box's bar is see-through, so it covers
+     * the letters and blips. */
+    if ((pc.hud_mask & BOXES) != 0u)
+    {
+        /* always on: the full rectangle, so the icons on the panel's rim stay in it (the panel's own shape cut them in
+         * half: the outside half was warped with the world) */
         const bool minimap = always ? (p.x >= 40 && p.x < 720 && p.y >= 1720 && p.y < 2150) : on_minimap(c, 0.0);
         const bool compass = p.x >= 1320 && p.x < 2520 && p.y >= 30 && p.y < 170;
         if ((minimap && map_up) || (compass && compass_up))
+        {
             o = pc.t < 0.5 ? a0 : b0;
+            dbg = 3;
+        }
+    }
+    /* /data/ps5-fg-debugview (hud_mask bit 4): a colour per branch, the picture's luma underneath. Grey = both
+     * frames, red = A only, green = B only, dark blue = neither; on top: cyan static rule, magenta zero-motion
+     * fallback, white HUD; a yellow tint = a trail (secondary) vector, a blue tint = a hole, a green tint = a crack;
+     * NaN/huge vector = solid orange. */
+    if ((pc.hud_mask & 16u) != 0u)
+    {
+        const float lum = 0.25 + 0.5 * dot(o.rgb, vec3(0.299, 0.587, 0.114));
+        vec3 c = (visA && visB) ? vec3(lum) : (visA ? vec3(lum, 0.1, 0.1) : (visB ? vec3(0.1, lum, 0.1) : vec3(0.05, 0.05, 0.4)));
+        if (dbg == 1) c = vec3(0.0, lum, lum);
+        if (dbg == 2) c = vec3(lum, 0.0, lum);
+        if (dbg == 3) c = vec3(1.0);
+        if (kr != 0u && (kr & 0x80000000u) == 0u) c = mix(c, vec3(1.0, 1.0, 0.0), 0.5);
+        if (hole0 && !crack) c = mix(c, vec3(0.0, 0.0, 1.0), 0.5);
+        if (crack) c = mix(c, vec3(0.0, 1.0, 0.0), 0.5);
+        if (any(isnan(m)) || dot(m, m) > 4.0e6) c = vec3(1.0, 0.5, 0.0);
+        o = vec4(c, 1.0);
     }
     imageStore(outImg, p, bytes(o.rgb, b0.a));
 }

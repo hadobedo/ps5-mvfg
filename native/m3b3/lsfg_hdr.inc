@@ -1,5 +1,5 @@
 /* lsfg_hdr.inc - LSFG with 10-bit (HDR) display buffers (G6_MVFG=1; 2026-11-30, AI-assisted). Included by
- * loop_label_inline.inc after mvfg.inc: it uses mvfg's 10-bit detection (g_fg_hdr: mvfg_detect_hdr and the
+ * loop_label_inline.inc after mvfg.inc: it uses mvfg's 10-bit state (g_fg_hdr: the buffer test with the registered format as a veto, or the
  * /data/ps5-fg-hdr | -sdr overrides) and the driver's raw-view hook that mvview declares (ps5vk_ps5_set_raw_view,
  * patch_driver_ps5rawview.py - already in the prebuilt driver).
  *
@@ -17,10 +17,10 @@
  * ps5vk does not advertise STORAGE_IMAGE for A2B10G10R10 (ps5vk_image.c): the stores through format 50 rely on the
  * hardware, which one console (a base PS5 at 13.60, the unmodified game) has shown working.
  *
- * OPT-IN: /data/ps5-fg-lsfg-hdr (mvfg.inc g_fg_lsfg_hdr) turns it on; without it HDR selects mvfg as
- * before and this file installs nothing (the /data/ps5-fg-lsfg-rawcheck self-test aside). With it, while the 10-bit
- * detector has a change pending (g_fg_hdr_votes, ~1 s at a start or an HDR/SDR flip) LSFG's generated frames are not
- * shown, and if the path cannot work here (lsfg-hdr UNAVAILABLE) HDR falls back to mvfg.
+ * OPT-IN: the menu's LSFG in HDR, /data/ps5-fg-lsfg-hdr (mvfg.inc g_fg_lsfg_hdr) turns it on; without it HDR selects mvfg
+ * as before and this file installs nothing (the /data/ps5-fg-lsfg-rawcheck self-test aside). With it, while the format
+ * is not settled (g_fg_hdr_known, g_fg_hdr_votes) LSFG's generated frames are not shown, and if the path cannot work
+ * here (lsfg-hdr UNAVAILABLE) HDR falls back to mvfg.
  *
  * The words mirror ps5vk_write_image_descriptor (driver/ps5vk_draw.c) for a tiled 3840x2160 one-level one-layer
  * image with identity swizzle; the address is the image's VMA mapping (ps5vk maps direct memory at its GPU address:
@@ -182,7 +182,7 @@ static bool lsfg_hdr_prepare(uint32_t gens, uint32_t target)
     }
     /* the path on and the detector about to change its answer (the buffers' format is not the one LSFG records
      * with): its generated frames would be green or wrong for ~1 s - real frames only until it has decided */
-    const bool pending = g_fg_lsfg_hdr && !g_lh_forced && g_fg_hdr_votes > 0; /* forced: the votes are stale */
+    const bool pending = g_fg_lsfg_hdr && !g_lh_forced && (!g_fg_hdr_known || g_fg_hdr_votes > 0); /* not settled */
     g_lh_pending += pending;
     if (fmt == 0u)
     {
