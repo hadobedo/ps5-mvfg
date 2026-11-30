@@ -496,6 +496,15 @@ void main()
     const ivec2 osz = imageSize(outImg);
     if (p.x >= osz.x || p.y >= osz.y)
         return;
+    /* stale bit 3: Menus & pauses BLEND in a block without new motion, with the snapshot at the upscaler. There is no
+     * motion then (the game's motion target holds other data in a menu: 13 of 13 such blocks had invalid vectors,
+     * 2026-11-30), so the generated frame is a cross-fade of the two real ones at time t, not a warp */
+    if ((pc.stale & 8u) != 0u)
+    {
+        const vec4 fa = fetch(frameA, p), fb = fetch(frameB, p);
+        imageStore(outImg, p, bytes(mix(fa.rgb, fb.rgb, pc.t), fb.a));
+        return;
+    }
     /* a menu (owner 2026-11-28: the bottom-right button hints ghosted): the game stops calling its upscaler, so the
      * motion is the last world frame's and would drag the menu's text along it. A or B without world motion (in the
      * menu, entering it, leaving it): the nearer real frame, like the HUD rectangles. */
