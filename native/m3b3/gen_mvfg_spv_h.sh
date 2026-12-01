@@ -12,6 +12,11 @@ for p in 0 1 2 3 4 5 6 7 8; do
   output="$work_dir/mvfg$p.spv"
   log="$work_dir/mvfg$p.log"
   glslangValidator -V --target-env vulkan1.1 -DPASS=$p -o "$output" "$HERE/mvfg.comp" > "$log" || { cat "$log"; exit 1; }
+  # fork: the resolve (pass 6) with #43 + #123 + FSR3 fix2's HUD boxes crashed the console's SPIR-V import (its
+  # function-scope variables; the same fix as fsr3/gen_fsr3_spv_h.sh): optimised, none are left
+  if [ "$p" = 6 ]; then
+    spirv-opt -Os --strip-debug --target-env=vulkan1.1 "$output" -o "$output.opt" && mv -f "$output.opt" "$output"
+  fi
   spirv-val --target-env vulkan1.1 "$output"
 done
 python3 - "$work_dir" "$HERE/mvfg.comp" <<'EOF'
