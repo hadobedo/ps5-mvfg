@@ -791,7 +791,13 @@ static void mv_apply_snap_insert(bool cut)
 {
 #if G6_MVFG
     const int set = __atomic_load_n(&g_snap_set, __ATOMIC_ACQUIRE);
-    if (!g_fg_on || !g_snap_on || g_snap_user_off || set < 0 || !sceAgcCbNop || !g_fg_tags_cpu || g_stopped)
+#if G6_FSR3
+    /* FSR3 records the same snapshot passes (fsr3.inc), so it needs the snapshot at the upscaler too (fork port) */
+    const bool fg_mv = g_fg_on || (g_fsr3_on && g_fsr3_fi_ready);
+#else
+    const bool fg_mv = g_fg_on;
+#endif
+    if (!fg_mv || !g_snap_on || g_snap_user_off || set < 0 || !sceAgcCbNop || !g_fg_tags_cpu || g_stopped)
         return;
     uint64_t fsb = 0;
     __asm__ volatile("mov %%fs:0, %0" : "=r"(fsb));
