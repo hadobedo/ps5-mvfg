@@ -256,8 +256,8 @@ void main()
         return;
     int dbg = 13;
 
-    uint tCur = tags.tag[12u + slot_of(pc.seq)];
-    uint tPrv = tags.tag[12u + slot_of(pc.seq - 1u)];
+    uint tCur = tags.tag[slot_of(pc.seq)];
+    uint tPrv = tags.tag[slot_of(pc.seq - 1u)];
     bool copyOrFirst = ((pc.flags & (2u | 16u)) != 0u);
     bool passthrough = copyOrFirst || ((pc.flags & 8u) != 0u) ||
                        (tCur == (pc.seq | STALE)) || (tPrv == ((pc.seq - 1u) | STALE)) ||

@@ -54,6 +54,7 @@ struct fsr3_push
     uint32_t w;
     uint32_t h;
     uint32_t seq;
+    uint32_t rw, rh; /* the live render size (mvfg_block_inputs): FI_MV_PREP's snapshot reads */
 };
 
 static bool g_fsr3_ready = false;
@@ -221,7 +222,7 @@ static void fsr3_init(VkDevice device, VmaAllocator allocator)
     const VkDescriptorType t_of_clear[] = {SI, SB, ST, ST};
     const VkDescriptorType t_of_scatter[] = {SI, SI, SI, SB, ST};
     const VkDescriptorType t_of_resolve[] = {SI, SB, ST, ST};
-    const VkDescriptorType t_mv_prep[] = {SI, SI, ST, ST, ST, SB, SB};
+    const VkDescriptorType t_mv_prep[] = {SB, SI, ST, ST, ST, SB, SB}; /* 0: mvfg's snapshot ring */
     const VkDescriptorType t_mv_skeys[] = {SI, SB};
     const VkDescriptorType t_mv_swrite[] = {SI, SB, ST, ST};
     const VkDescriptorType t_mv_down4[] = {SI, ST, ST, ST, ST};
@@ -521,7 +522,7 @@ static void fsr3_init(VkDevice device, VmaAllocator allocator)
                 continue;
             }
             w.begin(g_fsr3_set_mv_prep[s]);
-            w.image(SI, g_mv_views[0]);
+            w.buffer(g_fg_snap, (VkDeviceSize)FG_RW * FG_RH * 8u * 3u); /* the snapshot at the upscaler, live size */
             w.image(SI, g_mv_views[1]);
             w.image(ST, g_fsr3_dm[s]);
             w.image(ST, g_fg_lvl[0][1]);
@@ -763,7 +764,17 @@ static bool fsr3_record(VkCommandBuffer cmd, uint64_t seq, uint32_t gens, uint32
         g_fg_cuts_seen = cuts;
         g_fg_cut_blocks += cut;
 
-        const bool active = !first && !stale && !cut;
+        /* the live render size and the snapshot at the game's upscaler, as mvfg_record does: mvfg's pass 0 fills (or,
+         * with the hook's snapshot, only tags) slot seq+1 of g_fg_snap, which FI_MV_PREP reads at that size */
+        fg_push fpc = {};
+        fpc.seq = (uint32_t)seq;
+        fpc.stale = (stale ? 1u : 0u) | (cut ? 2u : 0u);
+        mvfg_block_inputs(words, seq, new_calls, fpc);
+        const bool size_ok = !g_fg_res_out && seq >= g_fg_res_settle;
+        fg_dispatch(cmd, 0, g_fg_set_snap, fpc, FG_RW, FG_RH);
+        g_fg_last_seq = seq;
+
+        const bool active = !first && !stale && !cut && size_ok;
         const bool run_of = !g_fsr3_noof;
         const float t0 = gens == 2u ? (1.0f / 3.0f) : 0.5f;
         const float t1 = 2.0f / 3.0f;
@@ -771,9 +782,11 @@ static bool fsr3_record(VkCommandBuffer cmd, uint64_t seq, uint32_t gens, uint32
         fsr3_push pc = {};
         pc.num_levels = FSR3_LEVELS;
         pc.seq = (uint32_t)seq;
+        pc.rw = fpc.rw;
+        pc.rh = fpc.rh;
         pc.flags = (sw_hdr ? 1u : 0u) | (g_fg_hud_mask ? 4u : 0u) | (first ? 16u : 0u) |
                    (g_fg_hud_extra ? 32u : 0u) | (g_fg_hud_always ? 64u : 0u) | (g_fg_hdr ? 128u : 0u) |
-                   (!run_of ? 256u : 0u) | (active ? 512u : 0u) | ((stale || cut) ? 8u : 0u) | (cut ? 1024u : 0u) |
+                   (!run_of ? 256u : 0u) | (active ? 512u : 0u) | ((stale || cut || !size_ok) ? 8u : 0u) | (cut ? 1024u : 0u) |
                    (g_fsr3_dbg ? 2048u : 0u);
 
         const uint32_t next_slot = (uint32_t)((seq + 1ull) % 3ull);
@@ -842,8 +855,6 @@ static bool fsr3_record(VkCommandBuffer cmd, uint64_t seq, uint32_t gens, uint32
             return true;
         }
 
-        fg_push fpc = {};
-        fpc.seq = (uint32_t)seq;
         fpc.ntimes = gens;
         fpc.t0 = t0;
         fpc.t1 = t1;

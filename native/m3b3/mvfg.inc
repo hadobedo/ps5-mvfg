@@ -830,60 +830,10 @@ static void mvfg_snap_rebuild(const uint32_t words[3][8], uint32_t rw, uint32_t 
          g_snap_rebuilds == 1 ? "built" : "rebuilt", set, g_snapblk[set][0].n, rw, rh);
 }
 
-/* the worker, in place of LSFG's Record: true when this block writes `gens` generated frames into output set target */
-static bool mvfg_record(VkCommandBuffer cmd, uint64_t seq, uint32_t gens, uint32_t target)
+/* the block's render size (from the motion texture's descriptor) and the snapshot-at-the-upscaler decision, into pc
+ * (rw / rh / s, stale bits 4 and 8); shared by mvfg_record and fsr3.inc's record */
+static void mvfg_block_inputs(const uint32_t words[3][8], uint64_t seq, uint64_t new_calls, fg_push &pc)
 {
-    const uint64_t count = g_backend->Advance();
-    if (g_fg_copy)
-    {
-        /* generation blocked (10-bit buffers without the opt-in, or the detector has not voted yet): our display
-         * buffers are still presented, so write the real frame through instead of leaving them stale */
-        fg_push pc = {};
-        pc.seq = (uint32_t)seq;
-        pc.ntimes = gens;
-        pc.hud_mask = 8u; /* bit 3: copy the real frame */
-        for (uint32_t g = 0; g < gens; g++)
-        {
-            pc.t = 0.5f;
-            pc.half_ = g;
-            fg_dispatch(cmd, 6, g_fg_set_resolve[count % 3][g][target & 1], pc, FG_OW, FG_OH);
-        }
-        g_fg_gen_blocks++;
-        return true;
-    }
-    uint32_t words[3][8];
-    uint64_t in[22];
-    if (!mv_snapshot(words, in))
-    {
-        g_fg_last_seq = ~0ull;
-        return false;
-    }
-    ps5vk_ps5_set_raw_view(g_mv_views[0], words[0]);
-    ps5vk_ps5_set_raw_view(g_mv_views[1], words[1]);
-    if (gens < 1 || gens > 2)
-        gens = 1;
-    fg_push pc = {};
-    pc.seq = (uint32_t)seq;
-    pc.ntimes = gens;
-    pc.t0 = gens == 2 ? 1.0f / 3.0f : 0.5f;
-    pc.t1 = 2.0f / 3.0f;
-    /* bit 1 = the display buffers are 10-bit (HDR): the input images hold packed 2:10:10:10 words;
-     * bit 2 = the money, the status bars and the vehicle popup, each held while it is seen on screen (mvfg.comp);
-     * bit 4 = the minimap and compass boxes always on (/data/ps5-fg-hudalways; off by default): their check is skipped */
-    pc.hud_mask = (g_fg_hud_mask ? 1u : 0u) | (g_fg_hdr ? 2u : 0u) | (g_fg_hud_extra ? 4u : 0u) | (g_fg_hud_always ? 16u : 0u);
-    /* did the game run its upscaler (new motion) since the last block? */
-    const uint64_t calls = g_mv_calls;
-    const uint64_t new_calls = calls - g_fg_calls_seen;
-    g_fg_calls_seen = calls;
-    g_fg_call_hist[new_calls < 3 ? new_calls : 3]++;
-    g_fg_zero_run = new_calls ? 0u : g_fg_zero_run + 1u;
-    const bool stale = g_fg_stale_on && g_fg_zero_run >= FG_STALE_RUN;
-    g_fg_stale_blocks += stale;
-    const uint64_t cuts = g_mv_cuts;
-    const bool cut = g_fg_cut_on && cuts != g_fg_cuts_seen && new_calls != 0;
-    g_fg_cuts_seen = cuts;
-    g_fg_cut_blocks += cut;
-    pc.stale = (stale ? 1u : 0u) | (cut ? 2u : 0u);
     /* the render size from the motion texture's own image descriptor (GFX10: width-1 = dword1[31:30] | dword2[11:0] << 2,
      * height-1 = dword2[27:14]); res_pct 67 -> 2560x1440, 50 -> 1920x1080 */
     {
@@ -939,6 +889,63 @@ static bool mvfg_record(VkCommandBuffer cmd, uint64_t seq, uint32_t gens, uint32
                 pc.stale |= 8u;
         }
     }
+}
+
+/* the worker, in place of LSFG's Record: true when this block writes `gens` generated frames into output set target */
+static bool mvfg_record(VkCommandBuffer cmd, uint64_t seq, uint32_t gens, uint32_t target)
+{
+    const uint64_t count = g_backend->Advance();
+    if (g_fg_copy)
+    {
+        /* generation blocked (10-bit buffers without the opt-in, or the detector has not voted yet): our display
+         * buffers are still presented, so write the real frame through instead of leaving them stale */
+        fg_push pc = {};
+        pc.seq = (uint32_t)seq;
+        pc.ntimes = gens;
+        pc.hud_mask = 8u; /* bit 3: copy the real frame */
+        for (uint32_t g = 0; g < gens; g++)
+        {
+            pc.t = 0.5f;
+            pc.half_ = g;
+            fg_dispatch(cmd, 6, g_fg_set_resolve[count % 3][g][target & 1], pc, FG_OW, FG_OH);
+        }
+        g_fg_gen_blocks++;
+        return true;
+    }
+    uint32_t words[3][8];
+    uint64_t in[22];
+    if (!mv_snapshot(words, in))
+    {
+        g_fg_last_seq = ~0ull;
+        return false;
+    }
+    ps5vk_ps5_set_raw_view(g_mv_views[0], words[0]);
+    ps5vk_ps5_set_raw_view(g_mv_views[1], words[1]);
+    if (gens < 1 || gens > 2)
+        gens = 1;
+    fg_push pc = {};
+    pc.seq = (uint32_t)seq;
+    pc.ntimes = gens;
+    pc.t0 = gens == 2 ? 1.0f / 3.0f : 0.5f;
+    pc.t1 = 2.0f / 3.0f;
+    /* bit 1 = the display buffers are 10-bit (HDR): the input images hold packed 2:10:10:10 words;
+     * bit 2 = the money, the status bars and the vehicle popup, each held while it is seen on screen (mvfg.comp);
+     * bit 4 = the minimap and compass boxes always on (/data/ps5-fg-hudalways; off by default): their check is skipped */
+    pc.hud_mask = (g_fg_hud_mask ? 1u : 0u) | (g_fg_hdr ? 2u : 0u) | (g_fg_hud_extra ? 4u : 0u) | (g_fg_hud_always ? 16u : 0u);
+    /* did the game run its upscaler (new motion) since the last block? */
+    const uint64_t calls = g_mv_calls;
+    const uint64_t new_calls = calls - g_fg_calls_seen;
+    g_fg_calls_seen = calls;
+    g_fg_call_hist[new_calls < 3 ? new_calls : 3]++;
+    g_fg_zero_run = new_calls ? 0u : g_fg_zero_run + 1u;
+    const bool stale = g_fg_stale_on && g_fg_zero_run >= FG_STALE_RUN;
+    g_fg_stale_blocks += stale;
+    const uint64_t cuts = g_mv_cuts;
+    const bool cut = g_fg_cut_on && cuts != g_fg_cuts_seen && new_calls != 0;
+    g_fg_cuts_seen = cuts;
+    g_fg_cut_blocks += cut;
+    pc.stale = (stale ? 1u : 0u) | (cut ? 2u : 0u);
+    mvfg_block_inputs(words, seq, new_calls, pc);
     fg_dispatch(cmd, 0, g_fg_set_snap, pc, FG_RW, FG_RH); /* frame seq+1's motion + depth into its slot */
     const bool can = g_fg_last_seq == seq - 1 && count >= 1 && !g_fg_res_out && seq >= g_fg_res_settle;
     g_fg_last_seq = seq;
