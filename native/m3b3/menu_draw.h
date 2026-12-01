@@ -61,6 +61,7 @@ enum
     IT_OVERLAY, /* game patches */
     IT_BLUR,
     IT_SKIPINTRO,
+    IT_AUTO, /* the auto-launcher arms the launches (native/auto) */
     IT_XML, /* -> the players' own XML patches */
     IT_COUNT
 };
@@ -133,7 +134,7 @@ static const md_item MD_IT[IT_COUNT] = {
     {"☀", "Color & contrast", 4, {"OFF", "SUBTLE", "VIVID", "CINEMA"},
      "Vibrance & highlight-safe contrast in the RCAS pass.\nApplies at once (SDR + HDR; free when RCAS is on)."},
     {"☰", "Tuning", 0, {}, "The HUD, scene changes, the character guard, LSFG’s\nsettings - and saving your own preset."},
-    {"⚙", "Game patches", 0, {}, "The stats overlay, motion blur, skip intro and your own\nXML patches: no PS Patch System needed."},
+    {"⚙", "Game patches", 0, {}, "The stats overlay, motion blur, skip intro, auto-launch\nand your own XML patches: no PS Patch System needed."},
     {"▣", "HUD", 3, {"DETECT", "ALWAYS", "SOFT", "OTHER"}, ""}, /* help: MD_HUD_HELP */
     {"✂", "Scene changes", 2, {"REAL", "BLEND", "MIXED"},
      "Menus, pauses and camera cuts: REAL shows the real\nframe, BLEND generates frames across them anyway."},
@@ -148,6 +149,8 @@ static const md_item MD_IT[IT_COUNT] = {
     {"≈", "Motion blur", 2, {"ON", "OFF"}, "OFF: no blur smearing the generated frames.\nApplies at the next launch."},
     {"⇥", "Skip intro logos", 2, {"OFF", "ON"},
      "Skips the logo movie at startup (ZiZc3’s patch).\nApplies at the next launch."},
+    {"⚡", "Auto-launch", 2, {"ON", "OFF"},
+     "With the auto-launcher ELF. OFF: launches run without\nframe generation until it is started again."},
     {"◈", "Your XML patches", 0, {},
      "Your own patches in the PS Patch System's XML format,\nfrom /data/ps5-fg-patches/ or its xml_prospero folder."},
 };
@@ -220,7 +223,7 @@ static void md_page_set(int page, const int *ids, int n, const md_state &s)
 static void md_build_pages(const md_state &s)
 {
     static const int MAIN[] = {IT_PRESET, IT_MODE, IT_GEN, IT_RCAS, IT_COLOR, IT_TUNING, IT_PATCHES};
-    static const int PATCHES[] = {IT_OVERLAY, IT_BLUR, IT_SKIPINTRO, IT_XML};
+    static const int PATCHES[] = {IT_OVERLAY, IT_BLUR, IT_SKIPINTRO, IT_AUTO, IT_XML};
     const int gen = s.v[IT_GEN];
     int tuning[MD_MAX_ITEMS], n = 0;
     tuning[n++] = IT_HUD;
