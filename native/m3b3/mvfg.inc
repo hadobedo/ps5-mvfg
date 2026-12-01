@@ -699,6 +699,11 @@ static void mvfg_poll(void)
      * /data/ps5-fg-lsfg picks LSFG (the menu's Generator row writes it). The old /data/ps5-fg-mvfg flag only ever meant
      * MOTION, which is now the default anyway. */
     const bool mvfg_flag = !sw_on("/data/ps5-fg-lsfg");
+#if G6_FSR3
+    const bool fsr3_flag = sw_on("/data/ps5-fg-fsr3");
+#else
+    const bool fsr3_flag = false;
+#endif
     const bool lsfg_hdr = sw_on("/data/ps5-fg-lsfg-hdr"); /* opt-in */
     if (lsfg_hdr != g_fg_lsfg_hdr)
     {
@@ -707,11 +712,12 @@ static void mvfg_poll(void)
              lsfg_hdr ? "on (/data/ps5-fg-lsfg-hdr: its views read/written as 2_10_10_10, lsfg_hdr.inc)"
                       : "off (HDR selects mvfg by itself)");
     }
-    /* without LSFG (G6_LSFG_OPTIONAL and no valid Lossless.dll, lsfg_test.cpp): the motion-vector generator always */
-    const bool want = g_fg_ready && (!g_lsfg_avail || mvfg_flag || (g_fg_hdr && (!g_fg_lsfg_hdr || lsfg_hdr_unavailable())));
+    /* without LSFG (G6_LSFG_OPTIONAL and no valid Lossless.dll, lsfg_test.cpp): the motion-vector generator, unless FSR3 */
+    const bool want = !fsr3_flag && g_fg_ready &&
+                      (!g_lsfg_avail || mvfg_flag || (g_fg_hdr && (!g_fg_lsfg_hdr || lsfg_hdr_unavailable())));
     {
         static bool said = false;
-        if (!g_lsfg_avail && !mvfg_flag && !said)
+        if (!g_lsfg_avail && !mvfg_flag && !fsr3_flag && !said)
         {
             said = true;
             flog("/data/ps5-worker.txt", "live: LSFG picked, but it is unavailable (%s): the motion-vector generator\n",
@@ -741,8 +747,15 @@ static void mvfg_poll(void)
     g_fg_last_seq = ~0ull;
     if (!want && g_backend)
         g_backend->Reset(); /* LSFG's history is stale after frames it did not see */
+#if G6_FSR3
+    flog("/data/ps5-worker.txt", "live: %s\n",
+         want        ? "MOTION-VECTOR frame generation (mvfg)"
+         : fsr3_flag ? "mvfg off (FSR3 selected)"
+                     : "LSFG frame generation (mvfg off; LSFG restarts its history)");
+#else
     flog("/data/ps5-worker.txt", "live: %s\n",
          want ? "MOTION-VECTOR frame generation (mvfg)" : "LSFG frame generation (mvfg off; LSFG restarts its history)");
+#endif
 }
 
 static void fg_dispatch(VkCommandBuffer cmd, int pass, VkDescriptorSet set, const fg_push &pc, uint32_t w, uint32_t h)
@@ -1010,60 +1023,10 @@ static void mvfg_snap_rebuild(const uint32_t words[3][8], uint32_t rw, uint32_t 
          g_snap_rebuilds == 1 ? "built" : "rebuilt", set, g_snapblk[set][0].n, rw, rh);
 }
 
-/* the worker, in place of LSFG's Record: true when this block writes `gens` generated frames into output set target */
-static bool mvfg_record(VkCommandBuffer cmd, uint64_t seq, uint32_t gens, uint32_t target)
+/* the block's render size (from the motion texture's descriptor) and the snapshot-at-the-upscaler decision, into pc
+ * (rw / rh / s, stale bits 4 and 8); shared by mvfg_record and fsr3.inc's record (fork port) */
+static void mvfg_block_inputs(const uint32_t words[3][8], uint64_t seq, uint64_t new_calls, fg_push &pc)
 {
-    const uint64_t count = g_backend->Advance();
-    if (g_fg_copy)
-    {
-        /* generation blocked (10-bit buffers without the opt-in, or the detector has not voted yet): our display
-         * buffers are still presented, so write the real frame through instead of leaving them stale */
-        fg_push pc = {};
-        pc.seq = (uint32_t)seq;
-        pc.ntimes = gens;
-        pc.hud_mask = 8u; /* bit 3: copy the real frame */
-        for (uint32_t g = 0; g < gens; g++)
-        {
-            pc.t = 0.5f;
-            pc.half_ = g;
-            fg_dispatch(cmd, 6, g_fg_set_resolve[count % 3][g][target & 1], pc, FG_OW, FG_OH);
-        }
-        g_fg_gen_blocks++;
-        return true;
-    }
-    uint32_t words[3][8];
-    uint64_t in[22];
-    if (!mv_snapshot(words, in))
-    {
-        g_fg_last_seq = ~0ull;
-        return false;
-    }
-    ps5vk_ps5_set_raw_view(g_mv_views[0], words[0]);
-    ps5vk_ps5_set_raw_view(g_mv_views[1], words[1]);
-    if (gens < 1 || gens > 2)
-        gens = 1;
-    fg_push pc = {};
-    pc.seq = (uint32_t)seq;
-    pc.ntimes = gens;
-    pc.t0 = gens == 2 ? 1.0f / 3.0f : 0.5f;
-    pc.t1 = 2.0f / 3.0f;
-    /* bit 1 = the display buffers are 10-bit (HDR): the input images hold packed 2:10:10:10 words;
-     * bit 2 = the money, the status bars and the vehicle popup, each held while it is seen on screen (mvfg.comp);
-     * bit 4 = the minimap and compass boxes always on (/data/ps5-fg-hudalways; off by default): their check is skipped */
-    pc.hud_mask = (g_fg_hud_mask ? 1u : 0u) | (g_fg_hdr ? 2u : 0u) | (g_fg_hud_extra ? 4u : 0u) | (g_fg_hud_always ? 16u : 0u);
-    /* did the game run its upscaler (new motion) since the last block? */
-    const uint64_t calls = g_mv_calls;
-    const uint64_t new_calls = calls - g_fg_calls_seen;
-    g_fg_calls_seen = calls;
-    g_fg_call_hist[new_calls < 3 ? new_calls : 3]++;
-    g_fg_zero_run = new_calls ? 0u : g_fg_zero_run + 1u;
-    const bool stale = g_fg_stale_on && g_fg_zero_run >= FG_STALE_RUN;
-    g_fg_stale_blocks += stale;
-    const uint64_t cuts = g_mv_cuts;
-    const bool cut = g_fg_cut_on && cuts != g_fg_cuts_seen && new_calls != 0;
-    g_fg_cuts_seen = cuts;
-    g_fg_cut_blocks += cut;
-    pc.stale = (stale ? 1u : 0u) | (cut ? 2u : 0u);
     /* the render size from the motion texture's own image descriptor (GFX10: width-1 = dword1[31:30] | dword2[11:0] << 2,
      * height-1 = dword2[27:14]); res_pct 67 -> 2560x1440, 50 -> 1920x1080 */
     {
@@ -1119,6 +1082,63 @@ static bool mvfg_record(VkCommandBuffer cmd, uint64_t seq, uint32_t gens, uint32
                 pc.stale |= 8u;
         }
     }
+}
+
+/* the worker, in place of LSFG's Record: true when this block writes `gens` generated frames into output set target */
+static bool mvfg_record(VkCommandBuffer cmd, uint64_t seq, uint32_t gens, uint32_t target)
+{
+    const uint64_t count = g_backend->Advance();
+    if (g_fg_copy)
+    {
+        /* generation blocked (10-bit buffers without the opt-in, or the detector has not voted yet): our display
+         * buffers are still presented, so write the real frame through instead of leaving them stale */
+        fg_push pc = {};
+        pc.seq = (uint32_t)seq;
+        pc.ntimes = gens;
+        pc.hud_mask = 8u; /* bit 3: copy the real frame */
+        for (uint32_t g = 0; g < gens; g++)
+        {
+            pc.t = 0.5f;
+            pc.half_ = g;
+            fg_dispatch(cmd, 6, g_fg_set_resolve[count % 3][g][target & 1], pc, FG_OW, FG_OH);
+        }
+        g_fg_gen_blocks++;
+        return true;
+    }
+    uint32_t words[3][8];
+    uint64_t in[22];
+    if (!mv_snapshot(words, in))
+    {
+        g_fg_last_seq = ~0ull;
+        return false;
+    }
+    ps5vk_ps5_set_raw_view(g_mv_views[0], words[0]);
+    ps5vk_ps5_set_raw_view(g_mv_views[1], words[1]);
+    if (gens < 1 || gens > 2)
+        gens = 1;
+    fg_push pc = {};
+    pc.seq = (uint32_t)seq;
+    pc.ntimes = gens;
+    pc.t0 = gens == 2 ? 1.0f / 3.0f : 0.5f;
+    pc.t1 = 2.0f / 3.0f;
+    /* bit 1 = the display buffers are 10-bit (HDR): the input images hold packed 2:10:10:10 words;
+     * bit 2 = the money, the status bars and the vehicle popup, each held while it is seen on screen (mvfg.comp);
+     * bit 4 = the minimap and compass boxes always on (/data/ps5-fg-hudalways; off by default): their check is skipped */
+    pc.hud_mask = (g_fg_hud_mask ? 1u : 0u) | (g_fg_hdr ? 2u : 0u) | (g_fg_hud_extra ? 4u : 0u) | (g_fg_hud_always ? 16u : 0u);
+    /* did the game run its upscaler (new motion) since the last block? */
+    const uint64_t calls = g_mv_calls;
+    const uint64_t new_calls = calls - g_fg_calls_seen;
+    g_fg_calls_seen = calls;
+    g_fg_call_hist[new_calls < 3 ? new_calls : 3]++;
+    g_fg_zero_run = new_calls ? 0u : g_fg_zero_run + 1u;
+    const bool stale = g_fg_stale_on && g_fg_zero_run >= FG_STALE_RUN;
+    g_fg_stale_blocks += stale;
+    const uint64_t cuts = g_mv_cuts;
+    const bool cut = g_fg_cut_on && cuts != g_fg_cuts_seen && new_calls != 0;
+    g_fg_cuts_seen = cuts;
+    g_fg_cut_blocks += cut;
+    pc.stale = (stale ? 1u : 0u) | (cut ? 2u : 0u);
+    mvfg_block_inputs(words, seq, new_calls, pc);
     ts_begin(cmd, seq);
     fg_dispatch(cmd, 0, g_fg_set_snap, pc, FG_RW, FG_RH); /* frame seq+1's motion + depth into its slot */
     ts_mark(cmd, TS_SNAP);
