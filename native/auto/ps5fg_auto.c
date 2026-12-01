@@ -41,6 +41,7 @@
 #define AUTO_LOCK "/data/ps5-fg-auto.pid"
 #define AUTOARM_FLAG "/data/ps5-fg-autoarm"   /* read and removed by the payload (ps5fg.c) */
 #define LOADER_LOG "/data/ps5-fg-loader.txt"  /* the payload's report */
+#define LOADER_LOG_PREV "/data/ps5-fg-loader-prev.txt" /* the report of the cycle before: a payload that died never wrote its verdict */
 #define RUN_LOG "/data/ps5-lsfg-run.txt"      /* the module's counters: "flips=N gen=N ..." on the first line */
 #define GUARD "/data/ps5-fg-guard"            /* frame generation loaded, not yet seen running properly */
 #define AUTO_STOP "/data/ps5-fg-auto-stop"     /* a newer launcher asks this one to exit */
@@ -359,7 +360,11 @@ int main(void) {
         if (armed > 0 && armed != getpid()) {
             logf_("cycle %u: a payload is already armed (pid %d) - waiting for the game launch\n", cycle, (int)armed);
         } else {
-            (void)unlink(LOADER_LOG); /* the payload writes a new report; never read the last session's */
+            /* The payload writes a new report at every arming, so the last one is stale - but a payload that crashed or
+             * was killed mid-run never wrote its verdict, and deleting that report on the next arming is how the
+             * evidence of a failed cycle disappeared. Keep it (one generation) instead. */
+            (void)unlink(LOADER_LOG_PREV);
+            (void)rename(LOADER_LOG, LOADER_LOG_PREV);
             touch(AUTOARM_FLAG);
             const int rc = send_payload();
             if (rc != 0) {
