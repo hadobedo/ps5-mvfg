@@ -97,8 +97,8 @@ static const md_item MD_PITEMS[PI_COUNT] = {
     {"←", "Back", 0, {}, "Circle goes back too."},
 };
 static const md_item MD_ITEMS[MI_COUNT] = {
-    {"⚡", "Frame generation", 3, {"AUTO", "1×", "OFF"},
-     "AUTO matches the screen: 2 generated frames per real one\nat 120 Hz, 1 at 60 Hz. OFF shows real frames only."},
+    {"⚡", "Frame generation", 4, {"AUTO", "×2", "×3", "OFF"},
+     "AUTO matches the screen: ×3 at 120 Hz, ×2 at 60 Hz.\n×3 (40 to 120) needs 120 Hz. OFF: real frames only."},
     {"✦", "Generator", 2, {"MOTION", "LSFG"},
      "MOTION uses the game’s own motion vectors: sharper.\nLSFG: Lossless Scaling’s frame generation."},
     {"▣", "HUD boxes", 2, {"ALWAYS", "DETECT"},

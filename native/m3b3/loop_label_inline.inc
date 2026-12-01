@@ -67,8 +67,9 @@ static volatile uint64_t g_chain_gate = 0; /* the last seq whose chain is submit
  * and only cost the game 12 ms per try; the directory /data/ps5-fg-gate turns it on (polled live) */
 static volatile bool g_gate_on = false;
 static bool g_gate_wanted = false;
-/* the live generation count: /data/ps5-fg-gens0|gens1 override measure_refresh's choice (g_gens_auto) */
+/* the live generation count: /data/ps5-fg-gens0|gens1|gens2 override measure_refresh's choice (g_gens_auto) */
 static uint32_t g_gens_auto = 1;
+static uint32_t g_gens_screen = 1; /* what the display allows: 2 at ~120 Hz, 1 at 60 Hz (measure_refresh) */
 static uint64_t g_gens_changes = 0;
 extern "C" void ps5vk_ps5_set_flags(VkDevice device, uint32_t flags); /* patch_driver_ps5flags.py */
 static uint32_t g_driver_flags = 0;
@@ -378,6 +379,7 @@ static void measure_refresh(int32_t handle)
     if (rc == 0 && hz > 20.0 && hz < 300.0)
     {
         gens = hz >= 100.0 ? 2u : 1u;
+        g_gens_screen = gens;
         g_vblank_ticks = vb;
         g_period_ticks = vb * (gens + 1);
     }
@@ -420,7 +422,8 @@ static const char *fg_off_reason(void)
 }
 
 /* the live switches, read with the toggle (twice a second): how many generated frames per real one
- * (gens0 = none: the game's own cost alone; gens1 = one), and the gate. A changed count retimes the
+ * (gens0 = none: the game's own cost alone; gens1 = one; gens2 = two, only where the display allows it - at 60 Hz two
+ * would leave a 20 fps base, so it stays at one there), and the gate. A changed count retimes the
  * limiter to (gens + 1) vblanks; going from none back to some restarts LSFG's history (Reset), so it
  * never interpolates across the frames it skipped. */
 static void poll_live_switches(void)
@@ -432,6 +435,17 @@ static void poll_live_switches(void)
         want = 0;
     else if (sw_on("/data/ps5-fg-gens1"))
         want = 1;
+    else if (sw_on("/data/ps5-fg-gens2"))
+    {
+        want = g_gens_screen >= 2 ? 2u : 1u;
+        static bool said = false;
+        if (want < 2 && !said)
+        {
+            said = true;
+            flog("/data/ps5-worker.txt", "live: x3 (2 generated per real frame) needs a 120 Hz output: x2 at this %u Hz\n",
+                 g_vblank_ticks ? (unsigned)((g_tsc_hz + g_vblank_ticks / 2) / g_vblank_ticks) : 0u);
+        }
+    }
     if (want != g_gens)
     {
         const uint32_t was = g_gens;
