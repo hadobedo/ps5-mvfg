@@ -256,7 +256,7 @@ static void mx_pad(int s, uint32_t pressed)
 static void menu_read_switches(void)
 {
     mx_load();
-    g_mval[MI_GEN] = flag_on("gens0") ? 2 : flag_on("gens1") ? 1 : 0;
+    g_mval[MI_GEN] = flag_on("gens0") ? 3 : flag_on("gens1") ? 1 : flag_on("gens2") ? 2 : 0; /* AUTO, x2, x3, OFF */
     g_mval[MI_ENGINE] = flag_on("lsfg") ? 1 : 0; /* MOTION unless /data/ps5-fg-lsfg (mvfg.inc) */
     g_mval[MI_HUDBOX] = flag_on("hudalways") ? 0 : 1; /* DETECT unless /data/ps5-fg-hudalways (mvfg.inc) */
     g_mval[MI_STALE] = flag_on("nostale") ? 1 : 0;
@@ -290,8 +290,9 @@ static void menu_read_switches(void)
 /* the worker: the switches from the items' values */
 static void menu_write_switches(void)
 {
-    flag_set("gens0", g_mval[MI_GEN] == 2);
+    flag_set("gens0", g_mval[MI_GEN] == 3);
     flag_set("gens1", g_mval[MI_GEN] == 1);
+    flag_set("gens2", g_mval[MI_GEN] == 2);
     if (g_lsfg_avail) /* without LSFG its rows are fixed: the player's LSFG switches stay for a launch with the DLL */
     {
         flag_set("lsfg", g_mval[MI_ENGINE] == 1);
