@@ -48,6 +48,7 @@ enum
     MI_HUDRECT,
     MI_LSFGHDR,
     MI_FLOW,
+    MI_AUTO, /* the auto-launcher arms the launches (native/auto) */
     MI_PATCHES, /* -> the game patches page */
     MI_CLOSE,
     MI_COUNT
@@ -113,6 +114,8 @@ static const md_item MD_ITEMS[MI_COUNT] = {
      "Lets LSFG run with HDR output.\nExperimental: tested on a base PS5 only."},
     {"≋", "LSFG flow scale", 4, {"AUTO", "50%", "75%", "100%"},
      "LSFG’s optical-flow resolution: lower is faster.\nApplies at the next launch."},
+    {"⚡", "Auto-launch", 2, {"ON", "OFF"},
+     "With the auto-launcher ELF. OFF: launches run without frame\ngeneration until the auto-launcher is started again."},
     {"⚙", "Overlay & patches", 0, {},
      "The stats overlay, and the game patches (frame rate, 120 Hz,\nmotion blur...): no PS Patch System needed."},
     {"✕", "Close", 0, {}, "Circle closes the menu too.\nL1 + R1 + touchpad opens it again."},
