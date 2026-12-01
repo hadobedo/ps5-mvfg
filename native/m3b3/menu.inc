@@ -257,7 +257,11 @@ static void menu_read_switches(void)
 {
     mx_load();
     g_mval[MI_GEN] = flag_on("gens0") ? 3 : flag_on("gens1") ? 1 : flag_on("gens2") ? 2 : 0; /* AUTO, x2, x3, OFF */
+#if G6_FSR3
+    g_mval[MI_ENGINE] = flag_on("fsr3") ? 2 : flag_on("lsfg") ? 1 : 0; /* MOTION unless fsr3 or lsfg */
+#else
     g_mval[MI_ENGINE] = flag_on("lsfg") ? 1 : 0; /* MOTION unless /data/ps5-fg-lsfg (mvfg.inc) */
+#endif
     g_mval[MI_HUDBOX] = flag_on("hudalways") ? 0 : 1; /* DETECT unless /data/ps5-fg-hudalways (mvfg.inc) */
     g_mval[MI_STALE] = flag_on("nostale") ? 1 : 0;
     g_mval[MI_CUT] = flag_on("nocut") ? 1 : 0;
@@ -271,12 +275,20 @@ static void menu_read_switches(void)
         static md_item rows[MI_COUNT];
         for (int i = 0; i < MI_COUNT; i++)
             rows[i] = MD_ITEMS[i];
+#if G6_FSR3
+        /* MOTION and FSR3 need no DLL: LSFG's slot stays (the switches keep their values) but reads N/A and is skipped */
+        rows[MI_ENGINE] = {"✦", "Generator", 3, {"MOTION", "N/A", "FSR3"},
+                           "LSFG is unavailable: no Lossless Scaling 3.2.2.0\nLossless.dll in /data/ps5-lsfg."};
+#else
         rows[MI_ENGINE] = {"✦", "Generator", 1, {"MOTION"},
                            "LSFG is unavailable: no Lossless Scaling 3.2.2.0\nLossless.dll in /data/ps5-lsfg."};
+#endif
         rows[MI_LSFGHDR] = {"☀", "LSFG in HDR", 1, {"UNAVAILABLE"}, "Needs Lossless Scaling 3.2.2.0's Lossless.dll\nin /data/ps5-lsfg."};
         rows[MI_FLOW] = {"≋", "LSFG flow scale", 1, {"UNAVAILABLE"}, "Needs Lossless Scaling 3.2.2.0's Lossless.dll\nin /data/ps5-lsfg."};
         g_md_main = rows;
-        g_mval[MI_ENGINE] = g_mval[MI_LSFGHDR] = g_mval[MI_FLOW] = 0;
+        if (g_mval[MI_ENGINE] == 1)
+            g_mval[MI_ENGINE] = 0;
+        g_mval[MI_LSFGHDR] = g_mval[MI_FLOW] = 0;
     }
     g_pval[PI_STATS] = flag_on("stats") ? 1 : 0;
     g_pval[PI_FPS] = flag_on("patch-fps-unlock") ? 1 : flag_on("patch-fps-40") ? 2 : flag_on("patch-fps-full") ? 3 : 0;
@@ -294,6 +306,9 @@ static void menu_write_switches(void)
     flag_set("gens0", g_mval[MI_GEN] == 3);
     flag_set("gens1", g_mval[MI_GEN] == 1);
     flag_set("gens2", g_mval[MI_GEN] == 2);
+#if G6_FSR3
+    flag_set("fsr3", g_mval[MI_ENGINE] == 2); /* FSR3 needs no Lossless.dll: written either way */
+#endif
     if (g_lsfg_avail) /* without LSFG its rows are fixed: the player's LSFG switches stay for a launch with the DLL */
     {
         flag_set("lsfg", g_mval[MI_ENGINE] == 1);
@@ -501,6 +516,10 @@ static void menu_input(uint32_t b, uint64_t now)
     {
         const int n = items[s].nvals;
         vals[s] = (vals[s] + n + d) % n;
+#if G6_FSR3
+        if (!g_menu_page && s == MI_ENGINE && !g_lsfg_avail && vals[s] == 1) /* LSFG's N/A slot */
+            vals[s] = (vals[s] + n + d) % n;
+#endif
         g_menu_values++;
         g_menu_change++;
     }
