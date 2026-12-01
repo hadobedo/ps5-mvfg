@@ -300,6 +300,7 @@ static void menu_read_switches(void)
     g_pval[PI_GPUMEM] = flag_on("patch-gpumem") ? 1 : 0;
     g_pval[PI_SKIPINTRO] = flag_on("patch-skipintro") ? 1 : 0;
     g_pval[PI_CLOSEFIX] = flag_on("patch-closefix") ? 1 : 0;
+    g_mval[MI_AUTO] = flag_on("noauto") ? 1 : 0; /* ON unless /data/ps5-fg-noauto (native/auto) */
 }
 /* the worker: the switches from the items' values */
 static void menu_write_switches(void)
@@ -345,6 +346,7 @@ static void menu_write_switches(void)
     flag_set("patch-gpumem", g_pval[PI_GPUMEM] == 1);
     flag_set("patch-skipintro", g_pval[PI_SKIPINTRO] == 1);
     flag_set("patch-closefix", g_pval[PI_CLOSEFIX] == 1);
+    flag_set("noauto", g_mval[MI_AUTO] == 1);
     /* the players' own XML patches (page 2): applied at the next launch (native/one/user_patches.inc) */
     for (int k = 0; k < g_mx_n; k++)
         if (g_mx[k].usable)

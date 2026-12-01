@@ -52,6 +52,7 @@ enum
     MI_HUDRECT,
     MI_LSFGHDR,
     MI_FLOW,
+    MI_AUTO, /* the auto-launcher arms the launches (native/auto) */
     MI_PATCHES, /* -> the game patches page */
     MI_CLOSE,
     MI_COUNT
@@ -73,7 +74,7 @@ enum
     PI_BACK,
     PI_COUNT
 };
-#define MD_MAX_ITEMS 11
+#define MD_MAX_ITEMS 12
 struct md_item
 {
     const char *icon, *label;
@@ -127,6 +128,8 @@ static const md_item MD_ITEMS[MI_COUNT] = {
      "Lets LSFG run with HDR output.\nExperimental: tested on a base PS5 only."},
     {"≋", "LSFG flow scale", 4, {"AUTO", "50%", "75%", "100%"},
      "LSFG’s optical-flow resolution: lower is faster.\nApplies at the next launch."},
+    {"⚡", "Auto-launch", 2, {"ON", "OFF"},
+     "With the auto-launcher ELF. OFF: launches run without frame\ngeneration until the auto-launcher is started again."},
     {"⚙", "Overlay & patches", 0, {},
      "The stats overlay, and the game patches (frame rate, 120 Hz,\nmotion blur...): no PS Patch System needed."},
     {"✕", "Close", 0, {}, "Circle closes the menu too.\nL1 + R1 + touchpad opens it again."},
@@ -492,12 +495,12 @@ static void md_render(uint16_t *cv, const md_view &v)
     }
     md_hline(cv, MD_INSET + 252, 1.2f, L - 10, MD_W - L + 10, MD_WHITE, 0.7f, true);
 
-    /* the rows (eleven fit at 82 px a row, ten at 90, nine at the mock-up's 98) */
+    /* the rows (twelve fit at 75 px a row, eleven at 82, ten at 90, nine at the mock-up's 98) */
     int count = 0;
     const md_item *items = md_page_items(v.page, &count);
     if (count > MD_MAX_ITEMS)
         count = MD_MAX_ITEMS;
-    const float row_h = count > 10 ? 82.f : count > 9 ? 90.f : (float)MD_ROW_H;
+    const float row_h = count > 11 ? 75.f : count > 10 ? 82.f : count > 9 ? 90.f : (float)MD_ROW_H;
     for (int i = 0; i < count; i++)
     {
         const md_item &it = items[i];
