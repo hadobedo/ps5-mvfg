@@ -146,7 +146,6 @@ static bool lsfg_hdr_prepare(uint32_t gens, uint32_t target)
     const uint64_t now = tsc();
     if (now >= g_lh_next_poll)
     {
-        struct stat st;
         const bool rc = sw_on(LH_RAWCHECK_FLAG);
         if (rc != g_lh_rawcheck)
         {

@@ -475,7 +475,6 @@ static void mvview_init(VkDevice device, VmaAllocator allocator)
 static bool g_mv_arm_pending = false; /* the worker takes the misses baseline at its next look (it sees the counter) */
 static void mvview_poll(void)
 {
-    struct stat st;
     const bool want = sw_on("/data/ps5-mv-capture");
     if (want && !g_mv_flag_seen && g_mv_ready)
     {
