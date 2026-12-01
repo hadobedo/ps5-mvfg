@@ -191,6 +191,11 @@ static VkImageView g_fg_dil = VK_NULL_HANDLE;
 static VkImageView g_fg_lvl[2][FG_LEVELS + 1] = {};
 static uint32_t g_fg_lvl_w[FG_LEVELS + 1], g_fg_lvl_h[FG_LEVELS + 1];
 static VkBuffer g_fg_snap = VK_NULL_HANDLE, g_fg_keys = VK_NULL_HANDLE, g_fg_tags = VK_NULL_HANDLE;
+/* the hybrid's saved UI pixels (pass 9, binding 7 of the resolve sets): two generated frames at 4K, a word each. Its own
+ * buffer - FSR3 reads and writes MOTION's snapshot ring (g_fg_snap) between the save and the restore. FSR3 builds only;
+ * without it (other builds, or the allocation failed) binding 7 holds g_fg_snap and the hybrid does not run */
+#define FG_HSAVE_BYTES ((VkDeviceSize)FG_OW * FG_OH * 4u * 2u)
+static VkBuffer g_fg_hsave = VK_NULL_HANDLE;
 static VkSampler g_fg_sampler = VK_NULL_HANDLE;
 
 static VkImageView fg_image(VkDevice device, VmaAllocator allocator, uint32_t w, uint32_t h)
@@ -327,12 +332,12 @@ static void mvfg_init(VkDevice device, VmaAllocator allocator)
     const VkDescriptorType SI = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, SB = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
                            ST = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, CS = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
     const VkDescriptorType t0[] = {SI, SI, SB, SB}, t1[] = {SB, ST, SB, ST, ST}, t2[] = {ST, SB}, t3[] = {ST, SB, ST, ST},
-                           t4[] = {ST, ST}, t6[] = {CS, CS, ST, SB, SB, SB, ST};
+                           t4[] = {ST, ST}, t6[] = {CS, CS, ST, SB, SB, SB, ST, SB};
     const uint64_t c0 = tsc();
     const bool ok = fg_pass(device, 0, t0, 4) && fg_pass(device, 1, t1, 5) && fg_pass(device, 2, t2, 2) &&
                     fg_pass(device, 3, t3, 4) && fg_pass(device, 4, t4, 2) && fg_pass(device, 5, t4, 2) &&
-                    fg_pass(device, 6, t6, 7) && fg_pass(device, 7, t6, 7) && fg_pass(device, 8, t6, 7) &&
-                    fg_pass(device, 9, t6, 7) && fg_pass(device, 10, t0, 4);
+                    fg_pass(device, 6, t6, 8) && fg_pass(device, 7, t6, 8) && fg_pass(device, 8, t6, 8) &&
+                    fg_pass(device, 9, t6, 8) && fg_pass(device, 10, t0, 4);
     flog(L, "mvfg: 11 pipelines -> %s (%llu ms)\n", ok ? "ok" : "FAILED", (unsigned long long)(TSC_NS(c0, tsc()) / 1000000ull));
     if (!ok)
         return;
@@ -372,6 +377,11 @@ static void mvfg_init(VkDevice device, VmaAllocator allocator)
          (rn * 8u * 3u + rn * 8u + rn * 8u * 3u + rn * 8u) >> 20, res ? "ok" : "FAILED");
     if (!res)
         return;
+#if G6_FSR3
+    g_fg_hsave = fg_buffer(allocator, FG_HSAVE_BYTES, false, nullptr);
+    flog(L, "mvfg: the hybrid's UI save (%llu MB) -> %s\n", (unsigned long long)(FG_HSAVE_BYTES >> 20),
+         g_fg_hsave ? "ok" : "FAILED (the hybrid runs as FSR3)");
+#endif
 
     /* descriptor sets */
     {
@@ -461,6 +471,10 @@ static void mvfg_init(VkDevice device, VmaAllocator allocator)
                 w.buffer(g_fg_snap, snap_bytes);
                 w.buffer(g_fg_tags, FG_TAGS_BYTES);
                 w.image(ST, out);
+                if (g_fg_hsave)
+                    w.buffer(g_fg_hsave, FG_HSAVE_BYTES);
+                else
+                    w.buffer(g_fg_snap, snap_bytes); /* binding 7 unused: no hybrid */
                 w.commit(device);
                 sets = sets && g_fg_set_resolve[r][g][target];
             }
@@ -799,10 +813,10 @@ static void mvfg_snap_rebuild(const uint32_t words[3][8], uint32_t rw, uint32_t 
          g_snap_rebuilds == 1 ? "built" : "rebuilt", set, g_snapblk[set][0].n, rw, rh);
 }
 
-/* the live render size into pc (rw, rh, s) from the motion texture's own descriptor, and the snapshot at the upscaler
- * (its blocks rebuilt when the descriptors change; pc.stale bit 2 while the hook inserts): mvfg_record and the LSFG
- * Guard's snapshot (lsfg_guard_record) */
-static void fg_live_size(fg_push &pc, const uint32_t words[3][8], uint64_t seq, uint64_t new_calls)
+/* the block's render size (from the motion texture's descriptor) and the snapshot-at-the-upscaler decision, into pc
+ * (rw / rh / s, stale bits 4 and 8); shared by mvfg_record, fsr3.inc's record and the LSFG Guard's snapshot
+ * (lsfg_guard_record) */
+static void mvfg_block_inputs(const uint32_t words[3][8], uint64_t seq, uint64_t new_calls, fg_push &pc)
 {
     /* the render size from the motion texture's own image descriptor (GFX10: width-1 = dword1[31:30] | dword2[11:0] << 2,
      * height-1 = dword2[27:14]); res_pct 67 -> 2560x1440, 50 -> 1920x1080 */
@@ -915,7 +929,7 @@ static bool mvfg_record(VkCommandBuffer cmd, uint64_t seq, uint32_t gens, uint32
     g_fg_cuts_seen = cuts;
     g_fg_cut_blocks += cut;
     pc.stale = (stale ? 1u : 0u) | (cut ? 2u : 0u);
-    fg_live_size(pc, words, seq, new_calls);
+    mvfg_block_inputs(words, seq, new_calls, pc);
     fg_dispatch(cmd, 0, g_fg_set_snap, pc, FG_RW, FG_RH); /* frame seq+1's motion + depth into its slot */
     const bool can = g_fg_last_seq == seq - 1 && count >= 1 && !g_fg_res_out && seq >= g_fg_res_settle;
     g_fg_last_seq = seq;
@@ -982,7 +996,7 @@ static void lsfg_guard_record(VkCommandBuffer cmd, uint64_t seq, uint32_t gens, 
     const bool cut = g_fg_cut_on && cuts != g_fg_cuts_seen && new_calls != 0;
     g_fg_cuts_seen = cuts;
     pc.stale = (stale ? 1u : 0u) | (cut ? 2u : 0u);
-    fg_live_size(pc, words, seq, new_calls);
+    mvfg_block_inputs(words, seq, new_calls, pc);
     fg_dispatch(cmd, 0, g_fg_set_snap, pc, FG_RW, FG_RH);
     /* the Guard reads frame seq's snapshot: not while the render size is out of range or that slot has the old size */
     if (!generated || g_backend->Count() == 0 || g_fg_res_out || seq < g_fg_res_settle)
@@ -997,7 +1011,7 @@ static void lsfg_guard_record(VkCommandBuffer cmd, uint64_t seq, uint32_t gens, 
  * UI pixels of each generated frame (right after LSFG's Record), true puts them back over FSR3's (after fsr3_record) */
 static void hybrid_pass(VkCommandBuffer cmd, uint64_t seq, uint32_t r, uint32_t gens, uint32_t target, bool restore)
 {
-    if (gens < 1 || gens > 2)
+    if (gens < 1 || gens > 2 || !g_fg_hsave)
         return;
     fg_push pc = {};
     pc.seq = (uint32_t)seq;

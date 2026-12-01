@@ -882,7 +882,12 @@ static void mv_apply_snap_insert(bool cut)
 {
 #if G6_MVFG
     const int set = __atomic_load_n(&g_snap_set, __ATOMIC_ACQUIRE);
-    if (!g_fg_on || !g_snap_on || g_snap_user_off || set < 0 || !sceAgcCbNop || !g_fg_tags_cpu || g_stopped)
+#if G6_FSR3
+    const bool fg_mv = g_fg_on || fsr3_active(); /* FSR3's 720p prep reads the same snapshot */
+#else
+    const bool fg_mv = g_fg_on;
+#endif
+    if (!fg_mv || !g_snap_on || g_snap_user_off || set < 0 || !sceAgcCbNop || !g_fg_tags_cpu || g_stopped)
         return;
     uint64_t fsb = 0;
     __asm__ volatile("mov %%fs:0, %0" : "=r"(fsb));

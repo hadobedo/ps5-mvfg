@@ -992,12 +992,14 @@ void main()
  * saves its UI pixels (half_ 0 / 1: generation 0 / 1), FSR3 generates, and this pass puts them back (half_ 2 / 3).
  * UI = the game's own mark in its 8-bit display buffer (alpha 255 on everything it draws as UI; the world is 0, 85 or
  * 170 - mvfg.comp ui_px) in frame A or B, at the pixel or 2 px beside it (outlines, a small move). SDR only: 10-bit
- * buffers carry no mark. The saved words live in MOTION's snapshot buffer, which nothing reads while FSR3 runs. */
+ * buffers carry no mark. The saved words have their own buffer (binding 7, mvfg.inc g_fg_hsave): FSR3 reads and writes
+ * MOTION's snapshot ring between the save and the restore. */
 layout(set = 0, binding = 0) uniform sampler2D frameA; // frame j-1
 layout(set = 0, binding = 1) uniform sampler2D frameB; // frame j
 layout(set = 0, binding = 2, rgba16f) uniform readonly image2D lvl0; // (not used)
 layout(std430, set = 0, binding = 3) readonly buffer Keys { uint k[]; } keys; // (not used)
-layout(std430, set = 0, binding = 4) buffer Save { uint w[]; } save;
+layout(std430, set = 0, binding = 4) readonly buffer Snap { uvec2 px[]; } snap; // (not used)
+layout(std430, set = 0, binding = 7) buffer Save { uint w[]; } save;
 layout(std430, set = 0, binding = 5) readonly buffer Tags { uint tag[16]; } tags; // (not used)
 layout(set = 0, binding = 6, rgba8) uniform image2D outImg;
 bool ui_mark(sampler2D s, ivec2 q, ivec2 hi) { return texelFetch(s, clamp(q, ivec2(0), hi), 0).a >= 0.86; }
