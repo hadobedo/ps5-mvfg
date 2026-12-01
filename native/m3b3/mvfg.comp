@@ -10,7 +10,8 @@
 //
 // passes: 0 snap, 1 prep (3x3 nearest-depth dilation; clears), 2 scatter keys (B's texels to time t, 2x2 footprint,
 // atomicMax of depth: the nearest wins), 3 scatter motion (the winners), 4 pyramid down (farthest valid child),
-// 5 pyramid up (holes take the parent), 6 resolve (4K: two bilinear fetches, A-depth visibility, HUD keep),
+// 5 pyramid up (holes: at full resolution the surface bordering them, coarser the farthest cell around),
+// 6 resolve (4K: two bilinear fetches, A-depth visibility, HUD keep, inpaint where neither frame shows the point),
 // 7 HUD check (one invocation, before the resolves: is the minimap / compass up? -> tags.tag[3]),
 // 8 snap at the game's upscaler (inserted into the game's command buffer right after its apply; then pass 0 only tags).
 #extension GL_EXT_samplerless_texture_functions : require
@@ -210,6 +211,60 @@ void main()
         return;
     if (imageLoad(fine, o).w > 0.5)
         return;
+    /* At full resolution, the surface that borders the hole (2026-12-01). A hole beside a moving character is
+     * background B cannot see, and its motion is that of the background right next to it. The farthest cell around
+     * (build 25, below) is often something much farther - the sky past the character's head, the far side of the
+     * street - which moves faster on screen in a turn: A was then sampled too far out, its depth no longer matched
+     * the hole's, and with B a hole too the two samples were blended, B's through the character: a see-through double
+     * of him beside himself on every turn (base PS5, 13.60, HDR, 60 Hz). Here: the first texel of this level in each of
+     * 8 directions, out to 64. Some clearly farther than the nearest of them: the hole is uncovered background - the
+     * nearest of those farther ones (the wall behind the character, not the sky). All about as far: a crack inside one
+     * surface - the closest of them. None within reach: the farthest cell around, as below. Only the scatter's own
+     * texels count (w 1.0): the holes this pass fills are written with w 0.75, so one filled at the same moment by
+     * another invocation never decides. */
+    if (sz.x == int(RW) && sz.y == int(RH))
+    {
+        const int OFFS[12] = int[12](1, 2, 3, 4, 6, 8, 11, 16, 22, 32, 45, 64);
+        vec4 hit[8];
+        float hm[8];
+        int hd[8];
+        float zmin = 1e30;
+        int n = 0;
+        for (int k = 0; k < 8; ++k)
+        {
+            const ivec2 dir = ivec2(k == 0 || k == 4 || k == 5 ? 1 : (k == 1 || k == 6 || k == 7 ? -1 : 0),
+                                    k == 2 || k == 4 || k == 6 ? 1 : (k == 3 || k == 5 || k == 7 ? -1 : 0));
+            for (int s = 0; s < 12; ++s)
+            {
+                const ivec2 q = o + dir * OFFS[s];
+                if (q.x < 0 || q.y < 0 || q.x >= sz.x || q.y >= sz.y)
+                    break;
+                const vec4 v = imageLoad(fine, q);
+                if (v.w > 0.9)
+                {
+                    hit[n] = v;
+                    hm[n] = v.z > 0.0 ? NEAR / v.z : 1e5; /* metres */
+                    hd[n] = OFFS[s];
+                    zmin = min(zmin, hm[n]);
+                    n++;
+                    break;
+                }
+            }
+        }
+        if (n > 0)
+        {
+            int pick = -1;
+            for (int i = 0; i < n; ++i) /* the nearest of the clearly farther ones */
+                if (hm[i] > zmin * 1.15 + 0.2 && (pick < 0 || hm[i] < hm[pick]))
+                    pick = i;
+            if (pick < 0)
+                for (int i = 0; i < n; ++i) /* one surface all round: the closest */
+                    if (pick < 0 || hd[i] < hd[pick])
+                        pick = i;
+            imageStore(fine, o, vec4(hit[pick].xyz, 0.75));
+            return;
+        }
+    }
     /* build 25: the farthest valid cell among the parent and its 8 neighbours, not the parent alone. A hole is
      * background that B hides; right beside a silhouette its parent cell holds only the occluder (the one valid
      * child), so the hole got the occluder's motion and the scene stuck to the character for a frame, in blocks
@@ -232,7 +287,7 @@ void main()
             }
         }
     if (best.w > 0.5)
-        imageStore(fine, o, vec4(best.xyz, 1.0));
+        imageStore(fine, o, vec4(best.xyz, 0.75)); /* filled, not one of the scatter's texels (the test above) */
 }
 #elif PASS == 6 || PASS == 7 // ---------------- resolve: the generated frame at time t, at 4K (7: its HUD check) -------
 layout(set = 0, binding = 0) uniform sampler2D frameA; // frame j-1 (t = 0)
@@ -749,6 +804,34 @@ void main()
     if (panelA != panelB)
         wA = panelA ? 0.0 : 1.0;
     vec4 o = cA * wA + cB * (1.0 - wA);
+    /* Neither sample shows the point (2026-12-01): A has something nearer there and B a hole - the gap between the
+     * character's legs while he runs, covered by one leg in A and by the other in B. No frame shows this background,
+     * and the blend of the two samples was a see-through copy of a leg. Instead, the nearest texel around either
+     * sample that is as far as the point (8 directions, 8 to 32 px), from that sample's own frame: the background
+     * beside the gap. Not found (a gap wider than that): the blend, as before. */
+    if (!visA && !visB && inA && inB && (tags.tag[slot_of(prev)] & ~CUT) == prev)
+    {
+        const float zP = metres(v.z);
+        bool found = false;
+        for (int r = 1; r <= 4 && !found; ++r)
+            for (int k = 0; k < 8 && !found; ++k)
+                for (int f = 0; f < 2 && !found; ++f)
+                {
+                    const ivec2 dir = ivec2(k == 0 || k == 4 || k == 5 ? 1 : (k == 1 || k == 6 || k == 7 ? -1 : 0),
+                                            k == 2 || k == 4 || k == 6 ? 1 : (k == 3 || k == 5 || k == 7 ? -1 : 0));
+                    const vec2 q = (f == 0 ? qA : qB) + vec2(dir) * (8.0 * float(r));
+                    if (any(lessThan(q, vec2(0.0))) || any(greaterThanEqual(q, lim)))
+                        continue;
+                    const ivec2 rq = clamp(ivec2(q / S), ivec2(0), ivec2(RW - 1u, RH - 1u));
+                    const uint sl = f == 0 ? slot_of(prev) : slot_of(pc.seq);
+                    const float d = uintBitsToFloat(snap.px[sl * SN + uint(rq.y) * SW + uint(rq.x)].y);
+                    if (metres(d) > zP * 0.9 - 0.05)
+                    {
+                        o = f == 0 ? fetch(frameA, ivec2(q)) : fetch(frameB, ivec2(q));
+                        found = true;
+                    }
+                }
+    }
     /* the HUD: the same at the same place in A and B while the scene moves under it -> keep it in place */
     const vec4 a0 = fetch(frameA, p), b0 = fetch(frameB, p);
     if (hudBoth)
