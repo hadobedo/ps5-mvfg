@@ -122,6 +122,9 @@ struct sw_ent
 static sw_ent g_sw[SW_MAX];
 static volatile int g_sw_n = 0;
 static volatile int g_sw_lock = 0;
+/* the housekeeping thread could not be started: then the switches are read and written right where they are used,
+ * as before the cache (more file I/O on the worker, but a switch created over FTP still applies) */
+static volatile bool g_hk_failed = false;
 static int sw_find(const char *path)
 {
     const int n = __atomic_load_n(&g_sw_n, __ATOMIC_ACQUIRE);
@@ -149,6 +152,11 @@ static int sw_add(const char *path, int on)
 /* is the switch (a file or folder) there? */
 static bool sw_on(const char *path)
 {
+    if (__atomic_load_n(&g_hk_failed, __ATOMIC_ACQUIRE))
+    {
+        struct stat st;
+        return stat(path, &st) == 0;
+    }
     const int i = sw_find(path);
     if (i >= 0)
         return g_sw[i].on != 0;
@@ -163,8 +171,10 @@ static void sw_set(const char *path, bool on)
     int i = sw_find(path);
     if (i < 0)
         i = sw_add(path, on ? 1 : 0);
-    if (i < 0)
+    if (i < 0 || __atomic_load_n(&g_hk_failed, __ATOMIC_ACQUIRE))
     {
+        if (i >= 0)
+            g_sw[i].on = on ? 1 : 0;
         if (on)
             (void)mkdir(path, 0777);
         else if (rmdir(path) != 0)
@@ -225,8 +235,24 @@ static void start_hk_thread(void)
     if (pthread_attr_setstack(&attr, g_hk_stack, sizeof(g_hk_stack)) == 0)
         g_hk_ok = pthread_create(&th, &attr, hk_thread, nullptr) == 0;
     pthread_attr_destroy(&attr);
-    flog("/data/ps5-worker.txt", "inline: housekeeping thread %s (switches cached, the counters file written there)\n",
-         g_hk_ok ? "on" : "FAILED - the worker does it itself");
+    if (!g_hk_ok)
+    {
+        /* no thread to keep the cache fresh or write the menu's switches: back to reading and writing them directly,
+         * starting with any write the menu asked for before this */
+        __atomic_store_n(&g_hk_failed, true, __ATOMIC_RELEASE);
+        const int n = __atomic_load_n(&g_sw_n, __ATOMIC_ACQUIRE);
+        for (int i = 0; i < n; i++)
+        {
+            const int w = __atomic_exchange_n(&g_sw[i].want, -1, __ATOMIC_ACQ_REL);
+            if (w == 1)
+                (void)mkdir(g_sw[i].path, 0777);
+            else if (w == 0 && rmdir(g_sw[i].path) != 0)
+                (void)unlink(g_sw[i].path);
+        }
+    }
+    flog("/data/ps5-worker.txt", "inline: housekeeping thread %s\n",
+         g_hk_ok ? "on (switches cached, the counters file written there)"
+                 : "FAILED - the worker reads and writes the switches and the counters file itself");
 }
 
 #if G6_MVVIEW
