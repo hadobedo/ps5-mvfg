@@ -380,9 +380,11 @@ static void mp_stock(mp_preset &p)
     p.v[IT_HUD] = HUD_DETECT, p.v[IT_UIMASK] = UIM_ON, p.v[IT_SCENE] = SCENE_REAL, p.v[IT_GUARD] = GUARD_ON;
     p.v[IT_FLOW] = 0;
 }
+static int menu_gen_runs(int gen);
 static int mp_val(const mp_preset &p, int id)
 {
-    return p.v[id] == MP_AUTO_VAL ? g_mp[0].v[id] : p.v[id];
+    const int v = p.v[id] == MP_AUTO_VAL ? g_mp[0].v[id] : p.v[id];
+    return id == IT_GEN && v >= 0 ? menu_gen_runs(v) : v; /* without LSFG: what runs in its place */
 }
 static bool mp_matches(const mp_preset &p)
 {
@@ -517,6 +519,7 @@ static void menu_refresh(void)
     s.render_off = g_ival[IT_UPSCALER] != UPS_TAA;
     s.out_off = g_ival[IT_UPSCALER] != UPS_TAA || !menu_out_live();
     s.ups_stuck = menu_upscaler_stuck();
+    s.lsfg = g_lsfg_avail;
     md_build_pages(s);
     g_menu_change++;
 }
@@ -797,6 +800,14 @@ static bool menu_hz_wanted(void)
     const int m = g_ival[IT_MODE];
     return m == MODE_OTHER ? flag_on("patch-120hz") : m == MODE_40_120 || m == MODE_60_120;
 }
+/* a Generator value that can run now: without LSFG (no valid Lossless.dll) LSFG runs as MOTION -
+ * what the module does with those switches then (mvfg.inc), so the menu shows what runs */
+static int menu_gen_runs(int gen)
+{
+    if (g_lsfg_avail)
+        return gen;
+    return gen == GEN_LSFG ? GEN_MOTION : gen;
+}
 /* the rows' values from the switches as they are */
 static void menu_read_switches(void)
 {
@@ -807,6 +818,7 @@ static void menu_read_switches(void)
 #else
     g_ival[IT_GEN] = flag_on("lsfg") ? GEN_LSFG : GEN_MOTION; /* MOTION unless /data/ps5-fg-lsfg (mvfg.inc) */
 #endif
+    g_ival[IT_GEN] = menu_gen_runs(g_ival[IT_GEN]);
     g_ival[IT_RCAS] = flag_on("rcas-high") ? 3 : flag_on("rcas-med") ? 2 : flag_on("rcas-low") ? 1 : 0;
     g_ival[IT_COLOR] = flag_on("color-cinema") ? 3 : flag_on("color-vivid") ? 2 : flag_on("color-subtle") ? 1 : 0;
     const bool always = flag_on("hudalways"), soft = flag_on("nohudmask"); /* DETECT unless hudalways (mvfg.inc) */
@@ -847,11 +859,14 @@ static void menu_write_switches(void)
     }
     const int gen = g_ival[IT_GEN];
 #if G6_FSR3
-    flag_set("fsr3", gen == GEN_FSR3);
+    flag_set("fsr3", gen == GEN_FSR3); /* FSR3 needs no Lossless.dll: written either way */
     flag_set("hybrid", false); /* the hybrid is gone (2026-12-03): an old switch is cleared */
 #endif
-    flag_set("lsfg", gen == GEN_LSFG);
-    flag_set("mvfg", gen == GEN_MOTION); /* the old opt-in flag, kept in step for older builds */
+    if (g_lsfg_avail) /* without LSFG the player's LSFG switches stay as they are, for a launch with the DLL */
+    {
+        flag_set("lsfg", gen == GEN_LSFG);
+        flag_set("mvfg", gen == GEN_MOTION); /* the old opt-in flag, kept in step for older builds */
+    }
     flag_set("rcas-low", g_ival[IT_RCAS] == 1);
     flag_set("rcas-med", g_ival[IT_RCAS] == 2);
     flag_set("rcas-high", g_ival[IT_RCAS] == 3);
@@ -874,10 +889,13 @@ static void menu_write_switches(void)
     flag_set("noguard", g_ival[IT_GUARD] == GUARD_OFF);
     flag_set("nouimask", g_ival[IT_UIMASK] == UIM_OFF); /* mvfg_poll reads both live */
     flag_set("uimaskdebug", g_ival[IT_UIMASK] == UIM_SHOW);
-    flag_set("flow50", g_ival[IT_FLOW] == 1);
-    flag_set("flow75", g_ival[IT_FLOW] == 2);
-    flag_set("flow100", g_ival[IT_FLOW] == 3);
-    flag_set("lsfg-hdr", g_ival[IT_LSFGHDR] == 1);
+    if (g_lsfg_avail)
+    {
+        flag_set("flow50", g_ival[IT_FLOW] == 1);
+        flag_set("flow75", g_ival[IT_FLOW] == 2);
+        flag_set("flow100", g_ival[IT_FLOW] == 3);
+        flag_set("lsfg-hdr", g_ival[IT_LSFGHDR] == 1);
+    }
     flag_set("stats", (g_ival[IT_OVERLAY] & OVL_STATS) != 0); /* at once (the menu thread follows the value) */
     /* the game patches: the one payload applies them at the next launch (native/one/patches.inc). GPU memory and the
      * close game fix are no menu rows any more: GPU memory goes on by itself where it is needed, the close fix is on
@@ -1079,7 +1097,9 @@ static void menu_input(uint32_t b, uint64_t now)
     if (id == IT_UPSCALER && g_ival[id] == UPS_PSSR) /* PSSR kept: shown only */
         return;
     const int n = items[s].nvals, cur = g_ival[id];
-    const int next = cur < 0 || cur >= n ? (d > 0 ? 0 : n - 1) : (cur + n + d) % n; /* from OTHER / CUSTOM: an end */
+    int next = cur < 0 || cur >= n ? (d > 0 ? 0 : n - 1) : (cur + n + d) % n; /* from OTHER / CUSTOM: an end */
+    for (int k = 0; id == IT_GEN && k < n && menu_gen_runs(next) != next; k++) /* LSFG's N/A values: skipped */
+        next = (next + n + d) % n;
     if (id == IT_PRESET)
         mp_apply(next);
     else

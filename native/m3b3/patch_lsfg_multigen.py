@@ -15,10 +15,12 @@ The chain already supports up to 3 generations per frame (lsfg_common.h LSFG_MAX
 Run AFTER patch_lsfg_host.py and patch_lsfg_output_tiled.py on the /tmp work copy (setup.sh does, when
 G6_MULTIGEN=1). Anchors must match exactly once.
 """
+import os as _os_stage
+STAGE = _os_stage.environ.get("G6_STAGE", "/tmp")  # where setup.sh stages the build inputs
 import sys
 
-H = "/tmp/lsfg-src/lsfg_backend.h"
-C = "/tmp/lsfg-src/lsfg_backend.cpp"
+H = STAGE + "/lsfg-src/lsfg_backend.h"
+C = STAGE + "/lsfg-src/lsfg_backend.cpp"
 TAG = "the game 40->120"
 OUT_ARGS = ("m_device, extent, kOutputFormat,\n"
             "\t\t\tVK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |\n"
