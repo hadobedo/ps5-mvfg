@@ -1,4 +1,6 @@
-src = "/tmp/lsfg-src/lsfg_mipmaps.cpp"
+import os as _os_stage
+STAGE = _os_stage.environ.get("G6_STAGE", "/tmp")  # where setup.sh stages the build inputs
+src = STAGE + "/lsfg-src/lsfg_mipmaps.cpp"
 text = open(src).read()
 decl = 'extern "C" void lsfg_mark(int n);\n'
 text = text.replace('#include "lsfg_shaders.h"\n', '#include "lsfg_shaders.h"\n' + decl)
