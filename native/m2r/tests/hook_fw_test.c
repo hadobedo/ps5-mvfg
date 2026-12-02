@@ -10,7 +10,7 @@
  *   2. fw_alloc2_at_arm with the 13.00 row == the original m2inj expression for every value the original handled.
  *   3. 13.00 scenarios: old and new reghook leave the same shared struct and make the same calls, byte for byte.
  *   4. 11.60 scenarios: the 13.00 library address is never called; hook2 is installed only from a resolved slot.
- *   5. hook2's log stays inside reg_shared's page (the old one overruns into alloc_shared after 53 entries).
+ *   5. hook2's log stays inside reg_shared (REG_H2_MAX entries; alloc_shared follows it in frame generation's .bss slice).
  */
 #include <stdint.h>
 #include <stdio.h>
@@ -111,7 +111,8 @@ static uint64_t g_attr[8];
 /* arm the shared struct the way m2inj does */
 static void arm(uint64_t fn_alloc2, uint64_t got_val, uint32_t mod_mem_type) {
     memset(g_page, 0, sizeof(g_page));
-    memset(g_page + REG_SHARED_PAGE, 0xa5, sizeof(g_page) - REG_SHARED_PAGE); /* alloc_shared stand-in: canary */
+    /* alloc_shared stand-in, right after reg_shared as in the game: canary */
+    memset(g_page + sizeof(struct reg_shared), 0xa5, sizeof(g_page) - sizeof(struct reg_shared));
     g_loglen = 0;
     g_log[0] = 0;
     g_next_phys = 0x100000000;
@@ -177,7 +178,7 @@ static void take(struct snap *x) {
     x->got2 = g_got2;
 }
 
-/* 13.00: old and new must do the same thing. n_allocs <= 52 so neither log runs past the page. */
+/* 13.00: old and new must do the same thing. n_allocs <= REG_H2_MAX so both keep the same log (the new one stops there). */
 static void same_as_old(const char *name, uint64_t fn_alloc2, uint64_t got_val, int n_allocs) {
     static struct snap a, b;
     arm(fn_alloc2, got_val, 12);
@@ -257,10 +258,10 @@ int main(void) {
     const uint64_t lib13 = (uint64_t)(uintptr_t)f_alloc2; /* stands for 0x800299610: something callable */
 
     printf("3. 13.00: the new reghook against the original\n");
-    same_as_old("slot resolved at arm time", lib13, lib13, 10);
-    same_as_old("slot lazy at arm, fallback address armed", lib13, lazy_value(), 10);
-    same_as_old("no second allocator (fn_alloc2 = 0, slot empty)", 0, 0, 10);
-    same_as_old("52 allocations (the last entry inside the page)", lib13, lib13, 52);
+    same_as_old("slot resolved at arm time", lib13, lib13, REG_H2_MAX);
+    same_as_old("slot lazy at arm, fallback address armed", lib13, lazy_value(), REG_H2_MAX);
+    same_as_old("no second allocator (fn_alloc2 = 0, slot empty)", 0, 0, REG_H2_MAX);
+    same_as_old("REG_H2_MAX allocations (the log full)", lib13, lib13, REG_H2_MAX);
 
     printf("4. 11.60\n");
     {
@@ -318,20 +319,20 @@ int main(void) {
         CHECK(strstr(g_log, "count2") != 0, "the original is expected to drop ours on the second registration");
     }
 
-    printf("6. hook2's log stays in its page\n");
+    printf("6. hook2's log stays inside reg_shared\n");
     {
-        static unsigned char canary[sizeof(g_page) - REG_SHARED_PAGE];
+        static unsigned char canary[sizeof(g_page) - sizeof(struct reg_shared)];
         memset(canary, 0xa5, sizeof(canary));
         arm(lib13, lib13, 12);
         run_game(old_reg_entry, old_hook2, 70);
-        const int old_over = memcmp(g_page + REG_SHARED_PAGE, canary, sizeof(canary)) != 0;
+        const int old_over = memcmp(g_page + sizeof(struct reg_shared), canary, sizeof(canary)) != 0;
         arm(lib13, lib13, 12);
         run_game(new_reg_entry, new_hook2, 70);
-        const int new_over = memcmp(g_page + REG_SHARED_PAGE, canary, sizeof(canary)) != 0;
+        const int new_over = memcmp(g_page + sizeof(struct reg_shared), canary, sizeof(canary)) != 0;
         printf("  70 allocations: original %s alloc_shared, new %s (h2_n %lu, h2_seq %lu)\n",
                old_over ? "OVERWRITES" : "keeps", new_over ? "OVERWRITES it" : "keeps it",
                (unsigned long)g_shared->h2_n, (unsigned long)g_shared->h2_seq);
-        CHECK(!new_over, "the new hook2 must not write past reg_shared's page");
+        CHECK(!new_over, "the new hook2 must not write past reg_shared");
         CHECK(g_shared->h2_seq == 70, "every call must still be counted");
     }
 
