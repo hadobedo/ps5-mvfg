@@ -76,10 +76,10 @@ fit and the game's own large GPU block no longer does, so the game stops at star
 **Base PS5.** Its direct memory is ~12.1 GiB and the game reserves one 6236 MiB GPU block, leaving ~76 MiB: too
 little for the four extra display buffers, so the game stops at start-up. Apply **"GPU memory -1 GiB (base PS5 frame
 generation)"** from `patches/PPSA38500.xml` (it makes that block 1 GiB smaller at the ten places the size is written;
-the game's accounting stays consistent) and build the payload with `SF_POOL_BYTES=0` (no 1.25 GiB device-memory pool
-next to the game: the driver maps its own memory). The payload applies that patch by itself on a base PS5 (told apart
-by its direct memory: ~12.1 GiB against ~13.3 GiB on a PS5 Pro; the loader log says which it saw), so its switch is
-only needed with the PS Patch System. The 11.40 firmware row is in `fw_profiles.h`. The result and the
+the game's accounting stays consistent) and leave out the 1.25 GiB device-memory pool next to the game (the driver
+maps its own memory). The payload does both by itself on a base PS5 (told apart by its direct memory: ~12.1 GiB against
+~13.3 GiB on a PS5 Pro; the loader log says which it saw), so one build serves both consoles; the patch's switch is
+only needed with the PS Patch System, and `SF_POOL_BYTES` at build time still sets the pool outright. The 11.40 firmware row is in `fw_profiles.h`. The result and the
 remaining artifacts are in `docs/base-ps5-11.40/`.
 
 **HDR (2026-11-30).** 10-bit display buffers are detected from the game's own buffer: the resolve unpacks the packed
@@ -136,7 +136,8 @@ each showing only the rows that apply now:
   120 Hz output in one row; the frame rate applies at the next launch), Generator, Sharpness (RCAS), Color & contrast.
 - **Tuning:** HUD (`DETECT` / `ALWAYS` / `SOFT`), Scene changes (menus, pauses and camera cuts: `REAL` / `BLEND`),
   Character guard, LSFG flow scale and LSFG in HDR (with LSFG), and **Save as preset**.
-- **Game patches:** Overlay (`STATS`, the game's own FPS counter, or both), Motion blur, Skip intro logos, Your XML patches.
+- **Game patches:** Overlay (`STATS`, the game's own FPS counter, or both), Motion blur, Skip intro logos, Auto-launch
+  (`OFF`: the auto-launcher lets launches run without frame generation until it is started again), Your XML patches.
 
 **Presets** set the frame-generation and picture rows together (Mode, Generator, Sharpness, Color, Motion blur, HUD,
 Scene changes, Character guard, LSFG flow scale), never the overlay, skip intro or your XML patches. Four are built in

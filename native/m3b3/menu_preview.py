@@ -17,7 +17,7 @@ RX, RY, RW, RH = 2560, 512, 1024, 1152
 
 src, prefix = sys.argv[1], sys.argv[2]
 sel = sys.argv[3] if len(sys.argv) > 3 else '1'
-vals = sys.argv[4] if len(sys.argv) > 4 else '00211000000000100'
+vals = sys.argv[4] if len(sys.argv) > 4 else '002110000000001000'
 page = sys.argv[5] if len(sys.argv) > 5 else '0'
 
 subprocess.run(['g++', '-std=c++20', '-O2', '-mavx2', '-Wall', '-Wextra', '-o', BIN,
