@@ -1,9 +1,13 @@
+import os as _os_stage
+STAGE = _os_stage.environ.get("G6_STAGE", "/tmp")  # where setup.sh stages the build inputs
 import os
 import re
-# the pristine source: the owner's local checkout if present, else the copy setup.sh just staged (third_party/lsfg-vk)
-src = os.path.expanduser("~/build-328/ps5/coreorbis/orbis-shims/lsfg/lsfg_backend.cpp")
+# the pristine source: LSFG_REF if set, else the owner's local checkout if present, else the copy setup.sh just staged
+# (third_party/lsfg-vk)
+src = os.path.join(os.environ["LSFG_REF"], "lsfg_backend.cpp") if os.environ.get("LSFG_REF") else \
+    os.path.expanduser("~/build-328/ps5/coreorbis/orbis-shims/lsfg/lsfg_backend.cpp")
 if not os.path.exists(src):
-    src = "/tmp/lsfg-src/lsfg_backend.cpp"
+    src = STAGE + "/lsfg-src/lsfg_backend.cpp"
 text = open(src).read()
 
 # declare the marker at the top of the Create function's namespace (after #include block)
@@ -37,5 +41,5 @@ text = text.replace(
     "\tlsfg_mark(25);\n\tm_width = width;"
 )
 
-open("/tmp/lsfg-src/lsfg_backend.cpp", "w").write(text)
-print("wrote /tmp/lsfg-src/lsfg_backend.cpp with markers 21..25")
+open(STAGE + "/lsfg-src/lsfg_backend.cpp", "w").write(text)
+print("wrote $G6_STAGE/lsfg-src/lsfg_backend.cpp with markers 21..25")
