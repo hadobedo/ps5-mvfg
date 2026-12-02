@@ -1,6 +1,9 @@
 #version 450
-// Phase 2 Pass 11: Snapshot live 2560x1440 motion + depth (frame seq+1) into hardware-tiled 1280x720 RGBA16F
-// dual-depth history image (mv4K.x, mv4K.y, nearness_near, nearness_far), tag slot, and clear 720p scatter targets.
+// Phase 2 Pass 11: Frame seq+1's motion + depth into a hardware-tiled 1280x720 RGBA16F dual-depth history image
+// (mv4K.x, mv4K.y, nearness_near, nearness_far), and clear 720p scatter targets.
+// Read from mvfg's snapshot ring (taken at the game's upscaler, #43; 2560x1440 stride, the live render size
+// rw x rh in the push constants), not the live motion texture at the flip - at res_pct 50 that texture already holds
+// other data by then. The frame tag is the snapshot's own (tags.tag[slot], written by mvfg pass 0 / 8).
 //
 // Storing BOTH nearness_near (nearest occluder in the 2x2 1440p / 3x3 4K cell) AND nearness_far (farthest background
 // in the cell) as 17.0 - log2(1.0 + z_metres) gives <0.5% depth precision from 5 cm to 100 km in FP16, preserves
@@ -9,12 +12,9 @@
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
 const uint MW = 1280u, MH = 720u, MN = MW * MH;
-const uint RW = 2560u, RH = 1440u;
-const float S_4K = 1.5;
+const uint SW = 2560u, SH = 1440u, SN = SW * SH; /* the snapshot ring's fixed stride */
 const float NEAR = 0.05;
 const float MAX_EZ = 17.0;
-const uint STALE = 0x80000000u;
-const uint CUT   = 0x40000000u;
 
 layout(push_constant) uniform PC
 {
@@ -26,15 +26,15 @@ layout(push_constant) uniform PC
     uint w;          // 1280
     uint h;          // 720
     uint seq;        // frame sequence j (snapshots j+1)
+    uint rw;         // the live render size (<= SW x SH)
+    uint rh;
 } pc;
 
-layout(set = 0, binding = 0) uniform texture2D motion_tex; // 2560x1440 R16G16_SFLOAT
-layout(set = 0, binding = 1) uniform texture2D depth_tex;  // 2560x1440 R32_SFLOAT (reversed-Z)
+layout(std430, set = 0, binding = 0) readonly buffer Snap { uvec2 px[]; } snap; // mvfg's g_fg_snap: half2 mv, float depth
 layout(set = 0, binding = 2, rgba16f) uniform writeonly image2D dmOut;  // 1280x720 g_fsr3_dm[(seq+1)%3]
 layout(set = 0, binding = 3, rgba16f) uniform writeonly image2D lvl1a;  // 1280x720 g_fg_lvl[0][1]
 layout(set = 0, binding = 4, rgba16f) uniform writeonly image2D lvl1b;  // 1280x720 g_fg_lvl[1][1]
 layout(std430, set = 0, binding = 5) writeonly buffer Keys { uint k[]; } keys;
-layout(std430, set = 0, binding = 6) buffer Tags { uint tag[16]; } tags;
 
 float depth_to_nearness(float d)
 {
@@ -48,7 +48,12 @@ void main()
     if (o.x >= MW || o.y >= MH)
         return;
 
-    ivec2 b = ivec2(o * 2u);
+    /* the render pixels under this 720p texel: rw / 1280 per texel (2 at 1440p, 1.5 at 1080p) - its 2x2 from there */
+    const uint rw = max(pc.rw, 1u), rh = max(pc.rh, 1u);
+    const uint base = ((pc.seq + 1u) % 3u) * SN;
+    const ivec2 b = ivec2((o.x * rw) / MW, (o.y * rh) / MH);
+    const ivec2 hi = ivec2(int(rw) - 1, int(rh) - 1);
+    const float s4k = 3840.0 / float(rw); /* render pixels -> 4K */
     float bestNear = -1.0;
     float worstNear = 1e9;
     vec2 bestMv = vec2(0.0);
@@ -57,10 +62,11 @@ void main()
     {
         for (int dx = 0; dx < 2; ++dx)
         {
-            ivec2 q = b + ivec2(dx, dy);
-            float d = texelFetch(depth_tex, q, 0).x;
+            ivec2 q = min(b + ivec2(dx, dy), hi);
+            uvec2 w = snap.px[base + uint(q.y) * SW + uint(q.x)];
+            float d = uintBitsToFloat(w.y);
             float n = depth_to_nearness(d);
-            vec2 mv = texelFetch(motion_tex, q, 0).xy;
+            vec2 mv = unpackHalf2x16(w.x);
             if (n > bestNear)
             {
                 bestNear = n;
@@ -70,7 +76,7 @@ void main()
         }
     }
 
-    imageStore(dmOut, ivec2(o), vec4(bestMv * S_4K, bestNear, worstNear));
+    imageStore(dmOut, ivec2(o), vec4(bestMv * s4k, bestNear, worstNear));
 
     if ((pc.flags & 512u) != 0u)
     {
@@ -82,15 +88,5 @@ void main()
             keys.k[MN + idx] = 0u;
             imageStore(lvl1b, ivec2(o), vec4(0.0));
         }
-    }
-
-    if (o.x == 0u && o.y == 0u)
-    {
-        uint nextSeq = pc.seq + 1u;
-        uint slot = nextSeq % 3u;
-        uint mark = 0u;
-        if ((pc.flags & 8u) != 0u)
-            mark = ((pc.flags & 1024u) != 0u) ? CUT : STALE;
-        tags.tag[12u + slot] = nextSeq | mark;
     }
 }

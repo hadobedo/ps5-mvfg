@@ -54,6 +54,7 @@ struct fsr3_push
     uint32_t w;
     uint32_t h;
     uint32_t seq;
+    uint32_t rw, rh; /* the live render size (mvfg_block_inputs): FI_MV_PREP's snapshot reads */
 };
 
 static bool g_fsr3_ready = false;
@@ -64,6 +65,7 @@ static volatile bool g_fsr3_noof = false;        /* live diagnostic /data/ps5-fg
 static volatile bool g_fsr3_allbarriers = false; /* live diagnostic /data/ps5-fg-fsr3-allbarriers: barrier every dispatch */
 static volatile bool g_fsr3_dbg = false;         /* live diagnostic /data/ps5-fg-fsr3-dbg: fi_resolve tints each pixel by branch */
 static uint64_t g_fsr3_last_seq = ~0ull;
+static uint32_t g_fsr3_primed = 0; /* Phase 2 blocks since its history restarted (fsr3_record) */
 static uint64_t g_fsr3_blocks = 0, g_fsr3_gen_blocks = 0, g_fsr3_switches = 0;
 
 static VkPipeline g_fsr3_pipe[FSR3_PASSES] = {};
@@ -221,7 +223,7 @@ static void fsr3_init(VkDevice device, VmaAllocator allocator)
     const VkDescriptorType t_of_clear[] = {SI, SB, ST, ST};
     const VkDescriptorType t_of_scatter[] = {SI, SI, SI, SB, ST};
     const VkDescriptorType t_of_resolve[] = {SI, SB, ST, ST};
-    const VkDescriptorType t_mv_prep[] = {SI, SI, ST, ST, ST, SB, SB};
+    const VkDescriptorType t_mv_prep[] = {SB, SI, ST, ST, ST, SB, SB}; /* 0: mvfg's snapshot ring */
     const VkDescriptorType t_mv_skeys[] = {SI, SB};
     const VkDescriptorType t_mv_swrite[] = {SI, SB, ST, ST};
     const VkDescriptorType t_mv_down4[] = {SI, ST, ST, ST, ST};
@@ -521,7 +523,7 @@ static void fsr3_init(VkDevice device, VmaAllocator allocator)
                 continue;
             }
             w.begin(g_fsr3_set_mv_prep[s]);
-            w.image(SI, g_mv_views[0]);
+            w.buffer(g_fg_snap, (VkDeviceSize)FG_RW * FG_RH * 8u * 3u); /* the snapshot at the upscaler, live size */
             w.image(SI, g_mv_views[1]);
             w.image(ST, g_fsr3_dm[s]);
             w.image(ST, g_fg_lvl[0][1]);
@@ -638,6 +640,7 @@ static void fsr3_poll(void)
         if (noof != g_fsr3_noof)
         {
             g_fsr3_noof = noof;
+            g_fsr3_last_seq = ~0ull; /* the OF pyramid was not kept up while it was off: restart the history */
             flog("/data/ps5-worker.txt", "live: FSR3 Optical Flow passes %s (/data/ps5-fg-fsr3-noof)\n",
                  noof ? "OFF (FI resolve only)" : "ON");
         }
@@ -706,6 +709,13 @@ static void fsr3_fg_dispatch(VkCommandBuffer cmd, int pass, VkDescriptorSet set,
 
 static bool fsr3_record(VkCommandBuffer cmd, uint64_t seq, uint32_t gens, uint32_t target)
 {
+    /* an HDR switch changes how every frame is encoded: the history's frames are the other encoding */
+    static bool s_hdr = false;
+    if (g_fg_hdr != s_hdr)
+    {
+        s_hdr = g_fg_hdr;
+        g_fsr3_last_seq = ~0ull;
+    }
     /* the hybrid (mvfg.inc): LSFG's Record already moved the count on for this frame - use the one it used */
     const uint64_t count = g_hybrid_noadv ? g_backend->Count() - 1u : g_backend->Advance();
     const uint32_t r = (uint32_t)(count % 3ull);
@@ -748,7 +758,12 @@ static bool fsr3_record(VkCommandBuffer cmd, uint64_t seq, uint32_t gens, uint32
         ps5vk_ps5_set_raw_view(g_mv_views[0], words[0]);
         ps5vk_ps5_set_raw_view(g_mv_views[1], words[1]);
 
-        const bool first = (g_fsr3_last_seq != seq - 1ull) || (count < 1ull);
+        /* a restarted history primes two blocks: the resolve reads the dual-depth motion of this frame AND of the last
+         * one (dmPrev), and the first primed block only writes the next frame's - the block after it read a dm slot
+         * that was never written */
+        const bool gap = (g_fsr3_last_seq != seq - 1ull) || (count < 1ull);
+        g_fsr3_primed = gap ? 1u : (g_fsr3_primed < 3u ? g_fsr3_primed + 1u : 3u);
+        const bool first = g_fsr3_primed < 3u;
         g_fsr3_last_seq = seq;
         g_fsr3_blocks++;
 
@@ -764,7 +779,17 @@ static bool fsr3_record(VkCommandBuffer cmd, uint64_t seq, uint32_t gens, uint32
         g_fg_cuts_seen = cuts;
         g_fg_cut_blocks += cut;
 
-        const bool active = !first && !stale && !cut;
+        /* the live render size and the snapshot at the game's upscaler, as mvfg_record does: mvfg's pass 0 fills (or,
+         * with the hook's snapshot, only tags) slot seq+1 of g_fg_snap, which FI_MV_PREP reads at that size */
+        fg_push fpc = {};
+        fpc.seq = (uint32_t)seq;
+        fpc.stale = (stale ? 1u : 0u) | (cut ? 2u : 0u);
+        mvfg_block_inputs(words, seq, new_calls, fpc);
+        const bool size_ok = !g_fg_res_out && seq >= g_fg_res_settle;
+        fg_dispatch(cmd, 0, g_fg_set_snap, fpc, FG_RW, FG_RH);
+        g_fg_last_seq = seq;
+
+        const bool active = !first && !stale && !cut && size_ok;
         const bool run_of = !g_fsr3_noof;
         const float t0 = gens == 2u ? (1.0f / 3.0f) : 0.5f;
         const float t1 = 2.0f / 3.0f;
@@ -772,9 +797,11 @@ static bool fsr3_record(VkCommandBuffer cmd, uint64_t seq, uint32_t gens, uint32
         fsr3_push pc = {};
         pc.num_levels = FSR3_LEVELS;
         pc.seq = (uint32_t)seq;
+        pc.rw = fpc.rw;
+        pc.rh = fpc.rh;
         pc.flags = (sw_hdr ? 1u : 0u) | (g_fg_hud_mask ? 4u : 0u) | (first ? 16u : 0u) |
                    (g_fg_hud_extra ? 32u : 0u) | (g_fg_hud_always ? 64u : 0u) | (g_fg_hdr ? 128u : 0u) |
-                   (!run_of ? 256u : 0u) | (active ? 512u : 0u) | ((stale || cut) ? 8u : 0u) | (cut ? 1024u : 0u) |
+                   (!run_of ? 256u : 0u) | (active ? 512u : 0u) | ((stale || cut || !size_ok) ? 8u : 0u) | (cut ? 1024u : 0u) |
                    (g_fsr3_dbg ? 2048u : 0u);
 
         const uint32_t next_slot = (uint32_t)((seq + 1ull) % 3ull);
@@ -843,8 +870,6 @@ static bool fsr3_record(VkCommandBuffer cmd, uint64_t seq, uint32_t gens, uint32
             return true;
         }
 
-        fg_push fpc = {};
-        fpc.seq = (uint32_t)seq;
         fpc.ntimes = gens;
         fpc.t0 = t0;
         fpc.t1 = t1;
