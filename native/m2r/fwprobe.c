@@ -330,7 +330,7 @@ static const char *sym_name(uint64_t a) {
 /* ---- attached mode: the game is already running (run after the frame generation payload) ----
  * Reads the launch hook's record (reg_shared, eboot+0xe7c6000) and watches it: how many times the game registered
  * display buffers, what its last registration was, and where ours went. Read-only like the rest. */
-#define VA_REG_DATA 0xe7c6000u
+#define VA_REG_DATA REG_DATA_VA
 static void dump_reg(const struct reg_shared *r) {
     out("  registrations seen %lu | last call: handle %#lx set %lu start %lu count %lu attr %#lx\n",
         (unsigned long)r->seen_calls, (unsigned long)r->last[0], (unsigned long)r->last[1], (unsigned long)r->last[2],

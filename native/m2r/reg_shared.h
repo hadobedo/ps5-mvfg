@@ -53,8 +53,12 @@
 #define REG_VA_GOT2 0xa3eb400u
 #define REG_VA_GOT2_LAZY 0x8f68c96u
 #define REG_VA_EBOOT_END 0xe7c8000u
-/* reg_shared sits at eboot+0xe7c6000 and alloc_shared at +0xe7c7000: only this much is ours. h2[] runs past
- * that page if all 64 entries fill, so the hook stops logging at the last entry that fits. */
+/* Frame generation's data sits in the .bss slice no other mod uses (eboot 0xe7c54e8..0xe7c6000: past the game's own
+ * .bss, below VI-Patch's state at 0xe7c6000..0xe7c8000 - custom radio, gyro aim, weather, FOV, 120 Hz). It holds the
+ * module's published inputs, the world-wait counter, reg_shared and alloc_shared, so the allocation log keeps REG_H2_MAX
+ * entries (the game makes one or two allocations through hook2). */
+#define REG_DATA_VA 0xe7c5600u /* struct reg_shared */
+#define REG_H2_MAX 8u
 #define REG_SHARED_PAGE 0x1000u
 /* hook2's fixed offset in the reghook blob (reghook.ld places it, build.sh checks it, m2inj arms cave + this).
  * 0xC80, not the original 0xC00: reg_entry grew past 0xC00 with clang 21 (3082 bytes); hook2 (677) still ends
@@ -141,9 +145,8 @@ struct reg_shared {
     uint64_t first_handle;
     uint64_t first_set;
     uint64_t first_start;
-    /* The attribute struct copied at CALL time (the game's pointer is stale later); attr0 = the first call (any
-     * set, a diagnostic), attr1 = the latest registration ours were appended to. Its pixel-format word (attr1[4])
-     * is what the module's HDR veto reads. */
+    /* The attribute struct copied at CALL time (the game's pointer is stale later); attr0 = first call,
+     * attr1 = latest. The pixel-format word tells SDR from HDR. */
     uint64_t attr0[8];
     uint64_t attr1[8];
     uint64_t first_attr_seen;
@@ -154,5 +157,5 @@ struct reg_shared {
         int64_t avail_rc;
         uint64_t avail_size;
         int64_t avail_phys;
-    } h2[64];
+    } h2[REG_H2_MAX];
 };

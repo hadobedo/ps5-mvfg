@@ -5,6 +5,8 @@
 #define M2INJ_LOG one_log_line       /* ps5fg.c: m2inj's lines in the loader log too (players read that file) */
 #define M2INJ_CAVE one_cave_reghook  /* ps5fg.c (cave.inc): the reghook blob's place, around other mods (v0.6) */
 uintptr_t one_cave_reghook(int pid, uintptr_t base);
+#define M2INJ_HOOK2_AT one_cave_hook2  /* ps5fg.c (cave.inc): the second allocator's hook, placed on its own (0 = left out) */
+uintptr_t one_cave_hook2(int pid, uintptr_t base);
 #define main m2inj_main
 int m2inj_main(void);
 #include "m2inj.c"
@@ -12,3 +14,13 @@ int m2inj_main(void);
 /* the blob's size, for cave.inc's layout (ps5fg.c cannot include reghook_blob.h: one copy of the blob) */
 unsigned one_reghook_len(void);
 unsigned one_reghook_len(void) { return reghook_blob_len; }
+/* the blob's two parts (fork): the registration hook (its code, without the padding up to hook2) and hook2 */
+unsigned one_reghook_entry_len(void);
+unsigned one_reghook_entry_len(void) {
+    unsigned n = REG_HOOK2_OFF < reghook_blob_len ? REG_HOOK2_OFF : reghook_blob_len;
+    while (n > 0 && (reghook_blob[n - 1] == 0x00 || reghook_blob[n - 1] == 0xcc))
+        n--;
+    return n;
+}
+unsigned one_hook2_len(void);
+unsigned one_hook2_len(void) { return reghook_blob_len > REG_HOOK2_OFF ? reghook_blob_len - REG_HOOK2_OFF : 0; }
