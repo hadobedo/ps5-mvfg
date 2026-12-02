@@ -7,6 +7,8 @@
 #define A_MAGIC UINT64_C(0x6132334d46355350) /* "PS5FM32a" */
 #define A_PLACEHOLDER UINT64_C(0x5a5a4132425a5a5a)
 
+/* m3b3c's alloc_shared, in frame generation's .bss slice next to reg_shared (m2r/reg_shared.h REG_DATA_VA) */
+#define ALLOC_DATA_VA 0xe7c5b80u
 struct alloc_shared {
     uint64_t magic;
     uint64_t orig_setflip;
