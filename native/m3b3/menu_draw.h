@@ -164,6 +164,10 @@ static const char *const MD_GEN_HELP[4] = {
     "Lossless Scaling’s frame generation: the cleanest HUD\nand menus. Its flow scale (Tuning) sets its cost.",
     "AMD FidelityFX FSR 3.1 frame generation: sharp, and\nnative in HDR.",
     "FSR3’s picture with LSFG’s HUD and menus on top.\nSDR only: in HDR it runs as FSR3."};
+/* the Generator row's help when LSFG cannot run (G6_LSFG_OPTIONAL: no valid Lossless.dll, lsfg_test.cpp) */
+static const char *const MD_GEN_NOLSFG_HELP =
+    G6_FSR3 ? "LSFG and HYBRID are unavailable: no Lossless Scaling\n3.2.2.0 Lossless.dll in /data/ps5-lsfg."
+            : "LSFG is unavailable: no Lossless Scaling 3.2.2.0\nLossless.dll in /data/ps5-lsfg.";
 static const char *const MD_HUD_HELP[4] = {
     "The minimap and HUD from the real frame while they\nare seen, their rectangles kept sharp.",
     "The minimap and HUD boxes always from the real frame.\nBest in HDR, where seeing them is harder.",
@@ -178,6 +182,7 @@ struct md_state
     int npresets;                          /* the presets a press steps through */
     const char *preset_names[MD_MAX_VALS]; /* [npresets]: the shown-only name (CUSTOM / STOCK) */
     const char *preset_help, *save_help;
+    bool lsfg = true; /* LSFG can run: false shows its Generator values as N/A (the pad skips them) */
 };
 /* pages 0-2: the rows that apply now (md_build_pages), with the item each one is */
 static md_item g_md_rows[3][MD_MAX_ITEMS];
@@ -205,7 +210,14 @@ static void md_page_set(int page, const int *ids, int n, const md_state &s)
         else if (id == IT_MODE)
             it.help = MD_MODE_HELP[v >= 0 && v <= MODE_OTHER ? v : 0];
         else if (id == IT_GEN)
+        {
             it.help = MD_GEN_HELP[v >= 0 && v <= GEN_HYBRID ? v : 0];
+            if (!s.lsfg)
+            {
+                it.vals[GEN_LSFG] = it.vals[GEN_HYBRID] = "N/A";
+                it.help = MD_GEN_NOLSFG_HELP;
+            }
+        }
         else if (id == IT_HUD)
             it.help = MD_HUD_HELP[v >= 0 && v <= HUD_OTHER ? v : 0];
         else if (id == IT_SAVE)

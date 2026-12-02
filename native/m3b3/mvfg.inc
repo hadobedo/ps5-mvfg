@@ -605,11 +605,23 @@ static void mvfg_poll(void)
              lsfg_hdr ? "on (/data/ps5-fg-lsfg-hdr: its views read/written as 2_10_10_10, lsfg_hdr.inc)"
                       : "off (HDR selects mvfg by itself)");
     }
+    /* without LSFG (G6_LSFG_OPTIONAL and no valid Lossless.dll, lsfg_test.cpp): the motion-vector generator, unless FSR3 */
 #if G6_FSR3
-    const bool want = !fsr3_on && g_fg_ready && (mvfg_flag || (g_fg_hdr && (!g_fg_lsfg_hdr || lsfg_hdr_unavailable())));
+    const bool want = !fsr3_on && g_fg_ready &&
+                      (!g_lsfg_avail || mvfg_flag || (g_fg_hdr && (!g_fg_lsfg_hdr || lsfg_hdr_unavailable())));
 #else
-    const bool want = g_fg_ready && (mvfg_flag || (g_fg_hdr && (!g_fg_lsfg_hdr || lsfg_hdr_unavailable())));
+    const bool fsr3_on = false;
+    const bool want = g_fg_ready && (!g_lsfg_avail || mvfg_flag || (g_fg_hdr && (!g_fg_lsfg_hdr || lsfg_hdr_unavailable())));
 #endif
+    {
+        static bool said = false;
+        if (!g_lsfg_avail && !mvfg_flag && !fsr3_on && !said)
+        {
+            said = true;
+            flog("/data/ps5-worker.txt", "live: LSFG picked, but it is unavailable (%s): the motion-vector generator\n",
+                 g_lsfg_why);
+        }
+    }
     /* diagnostic (final-1160 build 10): /data/ps5-fg-test-copy forces copy mode live - the generated frames become
      * copies of the real one and passes 1-5 and 7 are skipped, so the game's frame time with and without it is what
      * the generation costs on the GPU */
