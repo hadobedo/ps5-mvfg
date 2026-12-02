@@ -103,7 +103,7 @@ int m3b3c_main(void);
 _Static_assert(VA_COUNT + 8u <= VA_REG_DATA, "the stub counter overlaps reg_shared");
 _Static_assert(VA_REG_DATA + sizeof(struct reg_shared) <= VA_ALLOC_DATA, "reg_shared overlaps alloc_shared");
 _Static_assert(VA_ALLOC_DATA + sizeof(struct alloc_shared) <= 0xe7c6000u, "alloc_shared runs into VI-Patch's state");
-#define STUB_LEN 21u /* lock inc [counter] (8) + movabs r11, orig (10) + jmp r11 (3) */
+#define STUB_LEN 27u /* movabs r11, counter (10) + lock inc [r11] (4) + movabs r11, orig (10) + jmp r11 (3) */
 _Static_assert(VA_STUB + STUB_LEN <= VA_STUB_PSSR && VA_STUB_PSSR + STUB_LEN <= VA_STUB_END,
                "stubs do not fit the cave gap");
 
@@ -344,20 +344,18 @@ static int install_count_stub(pid_t pid, uintptr_t stub, uintptr_t count, uintpt
             out("the cave gap at %#lx is not empty padding: stopping\n", (unsigned long)stub);
             return -1;
         }
-    /* lock inc qword [rip + (count - (stub + 8))]; movabs r11, orig; jmp r11.
+    /* movabs r11, count; lock inc qword [r11]; movabs r11, orig; jmp r11.
      * The game's code pages are execute-only (m0b/build.sh refuses rip-relative blob code for this reason), so
      * the stub reads no data from them: the first build's jmp [rip + 0] would have faulted at the first call
-     * (run 1 never got one - the game was closed first, item 54). The counter is in the data segment.
+     * (run 1 never got one - the game was closed first, item 54). The counter is in the data segment, by its
+     * absolute address (v0.7: the stub may sit in libc.prx, too far for a rip-relative reach on other layouts).
      * r11 is a scratch register at a call boundary (no arguments in it), so the apply function sees its
      * arguments unchanged. */
-    uint8_t code[STUB_LEN] = {0xf0, 0x48, 0xff, 0x05, 0, 0, 0, 0, 0x49, 0xbb, 0, 0, 0, 0, 0, 0, 0, 0, 0x41, 0xff, 0xe3};
-    const int64_t rel = (int64_t)count - (int64_t)(stub + 8);
-    if (rel > INT32_MAX || rel < INT32_MIN)
-        return -1;
-    const int32_t rel32 = (int32_t)rel;
-    memcpy(code + 4, &rel32, 4);
-    const uint64_t o64 = orig;
-    memcpy(code + 10, &o64, 8);
+    uint8_t code[STUB_LEN] = {0x49, 0xbb, 0, 0, 0, 0, 0, 0, 0, 0, 0xf0, 0x49, 0xff, 0x03,
+                              0x49, 0xbb, 0, 0, 0, 0, 0, 0, 0, 0, 0x41, 0xff, 0xe3};
+    const uint64_t c64 = count, o64 = orig;
+    memcpy(code + 2, &c64, 8);
+    memcpy(code + 16, &o64, 8);
     return wr(pid, stub, code, sizeof(code));
 }
 

@@ -18,6 +18,76 @@ unsigned one_threadblob_len(void); /* part_m3b3c.c */
 static int g_cl_pid = -1, g_cl_ok = 0;
 static uint8_t g_cl_pad = 0; /* the padding byte of this game process (cl_pad_byte) */
 static struct cl_piece g_cl[4];
+static uintptr_t g_cl_at = 0; /* what g_cl[k].va counts from: the eboot's base, or libc.prx's (one_cave_libc) */
+
+/* v0.7: our code goes into the free end of the game's own libc.prx code page, not the eboot's text padding. The
+ * padding after the eboot's .text is where every GTA VI code mod goes (VI-Patch, FPS unlockers, the players' XML
+ * patches), each placing its pieces at launch or later in-game; sharing it meant knowing every other mod's layout.
+ * The libc.prx bundled with the game ends its code at 0x115bf0, 0x2410 bytes short of its last code page, and no mod
+ * uses that. All four pieces are reached through absolute pointers (GOT and vtable slots), so they need not sit near
+ * the eboot. Used only when libc.prx is the dumped build (its last 16 code bytes) and the whole tail is still zero;
+ * otherwise the eboot padding as before. Test switch /data/ps5-fg-cave-eboot: always the eboot padding. */
+#define LT_MOD "libc.prx"
+#define LT_TEXT_END 0x115bf0u
+#define LT_PAGE_END 0x118000u
+#define LT_GOT_RB 0xa3eaa28u /* the eboot's RegisterBuffers2 GOT slot: linked = the game's modules are all loaded */
+static const uint8_t LT_TAIL16[16] = {0x2b, 0xe4, 0x07, 0x00, 0x01, 0x89, 0xd8, 0x5b,
+                                      0x41, 0x5e, 0x5d, 0xc3, 0x31, 0xdb, 0xeb, 0xf5};
+_Static_assert(LT_PAGE_END - LT_TEXT_END >= 0x2400u, "libc tail");
+/* 1 = placed in libc's tail; 0 = not yet (modules still loading: ask again); -1 = not usable here (eboot padding) */
+static int one_cave_libc(pid_t pid, uintptr_t base) {
+    struct stat st;
+    if (stat("/data/ps5-fg-cave-eboot", &st) == 0) {
+        out("code area: TEST /data/ps5-fg-cave-eboot - frame generation's code goes in the eboot padding\n");
+        return -1;
+    }
+    uint32_t h = 0;
+    if (kernel_dynlib_handle(pid, LT_MOD, &h) != 0 || !h) {
+        uint64_t got = 0;
+        if (rd(pid, base + LT_GOT_RB, &got, 8) != 0 || !got || (got >= base && got < base + 0x10000000u))
+            return 0; /* not linked yet: the game's libc.prx may still come */
+        out("code area: the game has no " LT_MOD ": the eboot padding\n");
+        return -1;
+    }
+    const uintptr_t lb = (uintptr_t)kernel_dynlib_mapbase_addr(pid, h);
+    static uint8_t tail[16 + (LT_PAGE_END - LT_TEXT_END)];
+    if (!lb || rd(pid, lb + LT_TEXT_END - 16, tail, sizeof(tail)) != 0)
+        return 0;
+    if (memcmp(tail, LT_TAIL16, 16) != 0) {
+        out("code area: " LT_MOD " is another build than this payload knows: the eboot padding\n");
+        return -1;
+    }
+    for (uint32_t i = 16; i < sizeof(tail); i++)
+        if (tail[i]) {
+            out("code area: the end of " LT_MOD "'s code is in use (+%#x): the eboot padding\n",
+                LT_TEXT_END + i - 16);
+            return -1;
+        }
+    /* pieces one after the other, 64-byte aligned, after a 64-byte gap */
+    g_cl[0] = (struct cl_piece){"the launch hook (m2inj)", 0, one_reghook_entry_len(), 0};
+    g_cl[3] = (struct cl_piece){"the second allocator's hook (m2inj hook2)", 0, one_hook2_len(), 0};
+    g_cl[1] = (struct cl_piece){"the module loader (m3b3c)", 0, one_threadblob_len(), 0};
+    g_cl[2] = (struct cl_piece){"the world-wait counters", 0, CL_STUBS_LEN, 0};
+    static const int order[4] = {0, 3, 1, 2};
+    uint32_t at = ((LT_TEXT_END + 63u) & ~63u) + 64u;
+    for (int i = 0; i < 4; i++) {
+        struct cl_piece *p = &g_cl[order[i]];
+        p->va = p->pref = at;
+        at = (at + p->len + 63u) & ~63u;
+    }
+    if (at > LT_PAGE_END) {
+        out("code area: frame generation's code (%u bytes) does not fit the end of " LT_MOD ": the eboot padding\n",
+            at - LT_TEXT_END);
+        return -1;
+    }
+    g_cl_at = lb;
+    g_cl_pad = 0;
+    out("code area: frame generation's code goes at the end of the game's " LT_MOD " (base %#lx), clear of the eboot "
+        "padding other mods use:\n", (unsigned long)lb);
+    for (int i = 0; i < 4; i++)
+        out("  %s at %s+%#x..%#x\n", g_cl[order[i]].name, LT_MOD, g_cl[order[i]].va, g_cl[order[i]].va + g_cl[order[i]].len);
+    return 1;
+}
 
 /* the pieces other mods claim by their settings (mod_reserve.h), appended to extra; returns the new count */
 static int one_mod_reserve(struct cl_range *extra, int ne) {
@@ -76,6 +146,15 @@ static int one_mod_reserve(struct cl_range *extra, int ne) {
 static int one_cave_compute(pid_t pid, uintptr_t base) {
     if (g_cl_pid == (int)pid)
         return g_cl_ok;
+    const int lt = one_cave_libc(pid, base);
+    if (lt == 0)
+        return 0;
+    if (lt == 1) {
+        g_cl_pid = (int)pid;
+        g_cl_ok = 1;
+        return 1;
+    }
+    g_cl_at = base;
     static uint8_t area[CL_HI - CL_LO];
     if (rd(pid, base + CL_LO, area, sizeof(area)) != 0)
         return 0;
@@ -142,12 +221,12 @@ static int one_cave_compute(pid_t pid, uintptr_t base) {
 /* part_m2inj.c (M2INJ_HOOK2_AT): the second allocator's hook, 0 = left out */
 uintptr_t one_cave_hook2(int pid, uintptr_t base);
 uintptr_t one_cave_hook2(int pid, uintptr_t base) {
-    return one_cave_compute((pid_t)pid, base) && g_cl[3].va ? base + g_cl[3].va : 0;
+    return one_cave_compute((pid_t)pid, base) && g_cl[3].va ? g_cl_at + g_cl[3].va : 0;
 }
 /* part_m2inj.c / part_m3b3c.c (M2INJ_CAVE / M3B3C_CAVE): the runtime address, 0 = no room */
 uintptr_t one_cave_reghook(int pid, uintptr_t base);
 uintptr_t one_cave_reghook(int pid, uintptr_t base) {
-    return one_cave_compute((pid_t)pid, base) ? base + g_cl[0].va : 0;
+    return one_cave_compute((pid_t)pid, base) ? g_cl_at + g_cl[0].va : 0;
 }
 uintptr_t one_cave_thread(int pid, uintptr_t base);
 uintptr_t one_cave_thread(int pid, uintptr_t base) {
@@ -156,7 +235,7 @@ uintptr_t one_cave_thread(int pid, uintptr_t base) {
     /* written only now, at the world: make sure nothing landed there since the launch hook (still padding) */
     static uint8_t now[0x1000];
     const uint32_t n = g_cl[1].len < sizeof(now) ? g_cl[1].len : (uint32_t)sizeof(now);
-    if (rd((pid_t)pid, base + g_cl[1].va, now, n) != 0)
+    if (rd((pid_t)pid, g_cl_at + g_cl[1].va, now, n) != 0)
         return 0;
     for (uint32_t i = 0; i < n; i++)
         if (now[i] != g_cl_pad) {
@@ -164,9 +243,9 @@ uintptr_t one_cave_thread(int pid, uintptr_t base) {
                 g_cl[1].va);
             return 0;
         }
-    return base + g_cl[1].va;
+    return g_cl_at + g_cl[1].va;
 }
 /* the world-wait counters (ps5fg.c wait_for_world): the first stub; the second follows at VA_STUB_PSSR - VA_STUB */
 static uintptr_t one_cave_stubs(pid_t pid, uintptr_t base) {
-    return one_cave_compute(pid, base) ? base + g_cl[2].va : 0;
+    return one_cave_compute(pid, base) ? g_cl_at + g_cl[2].va : 0;
 }
