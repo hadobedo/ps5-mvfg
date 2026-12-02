@@ -8,7 +8,7 @@
  *    and always (when VI-Patch is installed) the ones its in-game menu can switch on live: Gyro aim, No Bloom, Ultrawide.
  *  - GTAVI Unlock FPS (github.com/HSgod/ps5-fpsunlocker-gta6 v1.30): its 120 Hz hook unless refresh_hz=60, and its frame
  *    generation's code area with fg_probe=1.
- * Generated from VI-Patch's patches.h: the lines of each feature inside the padding (Custom radio: its whole cave). */
+ * Generated from VI-Patch's patches.h: the lines of each feature overlapping the padding (Custom radio: its whole cave). */
 #pragma once
 #include <stdint.h>
 
@@ -16,6 +16,7 @@ static const struct {
     const char *feature; /* the key in vipatch.txt */
     uint32_t va, len;
 } MR_VIPATCH[] = {
+    {"First person", 0x8f692e0u, 156u},
     {"No Bloom", 0x8f6bf00u, 90u},
     {"Freecam", 0x8f6b000u, 945u},
     {"Gyro aim", 0x8f6a600u, 512u},
