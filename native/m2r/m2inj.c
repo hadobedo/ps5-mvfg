@@ -32,7 +32,7 @@
 #define VA_REG_GOT 0xa3eaa28u
 #define VA_CAVE 0x8f6a000u
 #define VA_CAVE_END 0x8f6c000u
-#define VA_DATA 0xe7c6000u
+#define VA_DATA REG_DATA_VA /* reg_shared: frame generation's .bss slice (reg_shared.h) */
 #define VA_EBOOT_END 0xe7c8000u
 #define BUF_BYTES 33423360ULL
 /* NBUF = how many of OUR buffers we append to the game's 2 (total registered = 2 + NBUF). 4 is the
@@ -366,7 +366,13 @@ static int try_install(pid_t pid, uintptr_t *data_out) {
 
     s.fn_mprotect = fmp;
     s.got2 = base + REG_VA_GOT2;
+#ifdef M2INJ_HOOK2_AT
+    /* the one payload (fork): hook2 placed on its own, around other mods; 0 = left out (no room), the hook skips it */
+    const uintptr_t hook2_at = M2INJ_HOOK2_AT((int)pid, base);
+    s.hook2_addr = hook2_at;
+#else
     s.hook2_addr = cave + REG_HOOK2_OFF;
+#endif
     s.want_expand = 1;
     s.nbuf = g_nbuf();
     s.buf_bytes = BUF_BYTES;
@@ -395,7 +401,16 @@ static int try_install(pid_t pid, uintptr_t *data_out) {
 #ifdef NO_LATE_ALLOC
     s.late_done = 1; /* control build: hook2 only logs the game's requests, it allocates nothing of ours */
 #endif
+#ifdef M2INJ_HOOK2_AT
+    /* the registration hook's code (the blob up to hook2, without its padding) at cave, hook2 at its own place */
+    unsigned entry_len = REG_HOOK2_OFF < reghook_blob_len ? REG_HOOK2_OFF : reghook_blob_len;
+    while (entry_len > 0 && (blob[entry_len - 1] == 0x00 || blob[entry_len - 1] == 0xcc))
+        entry_len--;
+    if (wr(pid, data, &s, sizeof(s)) != 0 || wr(pid, cave, blob, entry_len) != 0 ||
+        (hook2_at && wr(pid, hook2_at, blob + REG_HOOK2_OFF, reghook_blob_len - REG_HOOK2_OFF) != 0)) {
+#else
     if (wr(pid, data, &s, sizeof(s)) != 0 || wr(pid, cave, blob, reghook_blob_len) != 0) {
+#endif
         g_why = "writing the hook into the game failed";
         return 0;
     }
