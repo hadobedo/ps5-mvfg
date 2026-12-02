@@ -221,6 +221,9 @@ static const char *const MD_GEN_HELP[3] = {
     "The game’s own motion vectors: the sharpest picture.\nThe character guard (Tuning) keeps the player clean.",
     "Lossless Scaling’s frame generation: the cleanest HUD\nand menus. Its flow scale (Tuning) sets its cost.",
     "AMD FidelityFX FSR 3.1 frame generation: sharp, and\nnative in HDR."};
+/* the Generator row's help when LSFG cannot run (G6_LSFG_OPTIONAL: no valid Lossless.dll, lsfg_test.cpp) */
+static const char *const MD_GEN_NOLSFG_HELP =
+    "LSFG is unavailable: no Lossless Scaling 3.2.2.0\nLossless.dll in /data/ps5-lsfg.";
 static const char *const MD_HUD_HELP[4] = {
     "The minimap and HUD from the real frame while they\nare seen, their rectangles kept sharp.",
     "The minimap and HUD boxes always from the real frame.\nBest in HDR, where seeing them is harder.",
@@ -259,6 +262,7 @@ struct md_state
     bool ups_greyed; /* the Upscaler row can change nothing (no live upscaler, or another launch render) */
     /* when set (menu.inc, with what runs now): the Upscaler and Render rows' help, the greyed Output row's help */
     const char *ups_help = nullptr, *render_help = nullptr, *out_off_help = nullptr;
+    bool lsfg = true; /* LSFG can run: false shows its Generator values as N/A (the pad skips them) */
 };
 /* pages 0-2 and 4: the rows that apply now (md_build_pages), with the item each one is (page 3 is built in menu.inc) */
 static md_item g_md_rows[MD_PAGES][MD_MAX_ITEMS];
@@ -286,7 +290,14 @@ static void md_page_set(int page, const int *ids, int n, const md_state &s)
         else if (id == IT_MODE)
             it.help = MD_MODE_HELP[v >= 0 && v <= MODE_OTHER ? v : 0];
         else if (id == IT_GEN)
+        {
             it.help = MD_GEN_HELP[v >= 0 && v <= GEN_FSR3 ? v : 0];
+            if (!s.lsfg)
+            {
+                it.vals[GEN_LSFG] = "N/A";
+                it.help = MD_GEN_NOLSFG_HELP;
+            }
+        }
         else if (id == IT_HUD)
             it.help = MD_HUD_HELP[v >= 0 && v <= HUD_OTHER ? v : 0];
         else if (id == IT_SAVE)
