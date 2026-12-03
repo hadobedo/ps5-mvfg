@@ -34,6 +34,25 @@ static uintptr_t g_cl_at = 0; /* what g_cl[k].va counts from: the eboot's base, 
 static const uint8_t LT_TAIL16[16] = {0x2b, 0xe4, 0x07, 0x00, 0x01, 0x89, 0xd8, 0x5b,
                                       0x41, 0x5e, 0x5d, 0xc3, 0x31, 0xdb, 0xeb, 0xf5};
 _Static_assert(LT_PAGE_END - LT_TEXT_END >= 0x2400u, "libc tail");
+/* The module loader is written only at the world, the other pieces at the launch hook. On a base PS5 at 13.60 (a
+ * tester's log, 2026-12-02) something wrote into the loader's still-empty place in between (another tool taking the
+ * first free bytes after our hooks): "no longer empty", and frame generation did not start. So the place is claimed
+ * at the launch hook with ud2 (0f 0b: traps if ever run, and no zero run for another tool to take), and one_cave_thread
+ * accepts that pattern. If it is overwritten anyway, the loader goes in the eboot padding instead (it is reached
+ * through the SetFlip GOT slot, so it can sit anywhere). */
+static int g_lt_claimed = 0;
+static void lt_claim(pid_t pid) {
+    uint8_t mark[64];
+    for (int i = 0; i < 64; i += 2)
+        mark[i] = 0x0f, mark[i + 1] = 0x0b;
+    const struct cl_piece *p = &g_cl[1];
+    int ok = 1;
+    for (uint32_t o = 0; ok && o < p->len; o += 64)
+        ok = wr(pid, g_cl_at + p->va + o, mark, p->len - o < 64 ? p->len - o : 64) == 0;
+    g_lt_claimed = ok;
+    if (!ok)
+        out("code area: could not claim the module loader's place in " LT_MOD " at the launch hook (it stays empty)\n");
+}
 /* 1 = placed in libc's tail; 0 = not yet (modules still loading: ask again); -1 = not usable here (eboot padding) */
 static int one_cave_libc(pid_t pid, uintptr_t base) {
     struct stat st;
@@ -82,6 +101,7 @@ static int one_cave_libc(pid_t pid, uintptr_t base) {
     }
     g_cl_at = lb;
     g_cl_pad = 0;
+    lt_claim(pid);
     out("code area: frame generation's code goes at the end of the game's " LT_MOD " (base %#lx), clear of the eboot "
         "padding other mods use:\n", (unsigned long)lb);
     for (int i = 0; i < 4; i++)
@@ -228,21 +248,52 @@ uintptr_t one_cave_reghook(int pid, uintptr_t base);
 uintptr_t one_cave_reghook(int pid, uintptr_t base) {
     return one_cave_compute((pid_t)pid, base) ? g_cl_at + g_cl[0].va : 0;
 }
+/* the module loader alone in the eboot padding, around everything there now (one_cave_thread's fallback) */
+static uintptr_t one_cave_eboot_loader(pid_t pid, uintptr_t base) {
+    static uint8_t area[CL_HI - CL_LO];
+    if (rd(pid, base + CL_LO, area, sizeof(area)) != 0)
+        return 0;
+    static struct cl_range extra[CL_MAX_EXTRA];
+    const char *who[CL_NKNOWN];
+    const uint8_t pad = cl_pad_byte(area);
+    int ne = cl_known_present(area, pad, extra, (int)CL_NKNOWN, who);
+    {
+        static uint32_t va[CL_MAX_EXTRA], len[CL_MAX_EXTRA];
+        const int nx = up_written_ranges(va, len, CL_MAX_EXTRA - ne);
+        for (int i = 0; i < nx; i++)
+            extra[ne].va = va[i], extra[ne].len = len[i], ne++;
+    }
+    ne = one_mod_reserve(extra, ne);
+    struct cl_piece p = {"the module loader (m3b3c)", 0x8f6b000u, one_threadblob_len(), 0};
+    if (cl_place(area, pad, extra, ne, &p, 1) >= 0 || !p.va) {
+        out("code area: no room for the module loader (%u bytes) in the eboot padding either\n", p.len);
+        return 0;
+    }
+    out("code area: the module loader goes in the eboot padding instead, at %#x..%#x\n", p.va, p.va + p.len);
+    return base + p.va;
+}
 uintptr_t one_cave_thread(int pid, uintptr_t base);
 uintptr_t one_cave_thread(int pid, uintptr_t base) {
     if (!one_cave_compute((pid_t)pid, base))
         return 0;
-    /* written only now, at the world: make sure nothing landed there since the launch hook (still padding) */
+    /* written only now, at the world: make sure nothing landed there since the launch hook (still padding, or still
+     * our claim in libc's tail) */
+    const int libc = g_cl_at != base;
     static uint8_t now[0x1000];
     const uint32_t n = g_cl[1].len < sizeof(now) ? g_cl[1].len : (uint32_t)sizeof(now);
     if (rd((pid_t)pid, g_cl_at + g_cl[1].va, now, n) != 0)
         return 0;
-    for (uint32_t i = 0; i < n; i++)
-        if (now[i] != g_cl_pad) {
-            out("code area: the module loader's place %#x is no longer empty (written since the launch hook)\n",
-                g_cl[1].va);
-            return 0;
-        }
+    for (uint32_t i = 0; i < n; i++) {
+        const uint8_t want = libc && g_lt_claimed ? ((i & 1) ? 0x0b : 0x0f) : g_cl_pad;
+        if (now[i] == want)
+            continue;
+        out("code area: the module loader's place %#x is no longer empty (written since the launch hook: at +%#x", g_cl[1].va,
+            i);
+        for (uint32_t k = i; k < n && k < i + 16; k++)
+            out(" %02x", now[k]);
+        out(")\n");
+        return libc ? one_cave_eboot_loader((pid_t)pid, base) : 0;
+    }
     return g_cl_at + g_cl[1].va;
 }
 /* the world-wait counters (ps5fg.c wait_for_world): the first stub; the second follows at VA_STUB_PSSR - VA_STUB */
