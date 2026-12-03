@@ -639,6 +639,7 @@ static void menu_refresh(void)
                      : menu_ul_ready() && !menu_out_live() ? MD_OUT_NOLIVE_HELP
                                                               : MD_OUT_OFF_HELP;
     s.lsfg = g_lsfg_avail;
+    s.lsfg_why = g_lsfg_why_code;
     md_build_pages(s);
     g_menu_change++;
 }

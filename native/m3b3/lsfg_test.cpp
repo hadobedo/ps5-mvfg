@@ -479,6 +479,9 @@ static bool submit_wait(VkCommandBuffer cmd, const char *what)
  * menu's LSFG rows say UNAVAILABLE); the other builds need the DLL and stop without it. */
 static bool g_lsfg_avail = !G6_LSFG_OPTIONAL;
 static char g_lsfg_why[160] = "";
+/* why LSFG is unavailable, for the menu's Generator help (menu_draw.h MD_GEN_NOLSFG_HELP): 0 not known, 1 no DLL,
+ * 2 another version, 3 its shaders unreadable, 4 its chain not made */
+static int g_lsfg_why_code = 0;
 #include "loop_label.inc"
 
 /* LSFG's optical-flow scale (the motion passes' resolution; the generated frame is always 4K). 40->120 runs
@@ -1854,7 +1857,10 @@ extern "C" __attribute__((visibility("default"))) int module_start(long argc, co
         const std::string path = lsfg::FindLosslessDll(LSFG_FOLDER);
         const int fd = path.empty() ? -1 : open(path.c_str(), O_RDONLY);
         if (fd < 0)
+        {
             snprintf(g_lsfg_why, sizeof(g_lsfg_why), "no Lossless.dll in " LSFG_FOLDER);
+            g_lsfg_why_code = 1;
+        }
         else
         {
             uint8_t buf[4096]; /* on the stack: the module region has little room left for statics */
@@ -1868,10 +1874,16 @@ extern "C" __attribute__((visibility("default"))) int module_start(long argc, co
             }
             close(fd);
             if (size != 7521280ull || h != 0xf472bfac9b8e3813ull)
+            {
                 snprintf(g_lsfg_why, sizeof(g_lsfg_why), "Lossless.dll is not Lossless Scaling 3.2.2.0's (%llu bytes)",
                          (unsigned long long)size);
+                g_lsfg_why_code = 2;
+            }
             else if (lsfg::LoadShaderModules(path, modules) != lsfg::LosslessStatus::Ok)
+            {
                 snprintf(g_lsfg_why, sizeof(g_lsfg_why), "Lossless.dll's shaders could not be read");
+                g_lsfg_why_code = 3;
+            }
             else
                 g_lsfg_avail = true;
         }
@@ -2000,6 +2012,7 @@ extern "C" __attribute__((visibility("default"))) int module_start(long argc, co
 #if G6_LSFG_OPTIONAL
         /* LSFG could not start (its memory, most likely): the motion-vector generator alone below */
         snprintf(g_lsfg_why, sizeof(g_lsfg_why), "LSFG's chain could not be made: %.100s", error.c_str());
+        g_lsfg_why_code = 4;
         g_lsfg_avail = false;
         error.clear();
 #if G6_ZEROCOPY

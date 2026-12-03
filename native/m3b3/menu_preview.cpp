@@ -156,6 +156,8 @@ int main(int argc, char **argv)
     check("upscaler stuck", 0, MD_UPS_STUCK_HELP);
     check("render off", 0, MD_RENDER_OFF_HELP);
     check("output off", 0, MD_OUT_OFF_HELP);
+    for (int i = 0; i < 5; i++)
+        check("no lsfg", i, MD_GEN_NOLSFG_HELP[i]);
     for (int page = 0; page < MD_PAGES; page++)
     {
         int n = 0;
