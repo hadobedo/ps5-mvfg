@@ -75,6 +75,8 @@ enum
 /* a mode: the render (bits 0-3, UL_KEEP / UL_1080 / UL_720) | UL_OUT4K (4K output). At 4K the render is at
  * most 1080 (UL_KEEP there means 1080): 1440 into 4K was never run (memory) and is not offered. */
 #define UL_OUT4K 0x10u
+#define UL_SETTLE_NS 1500000000ull /* test build: a menu pick stands this long before its reset */
+#define UL_LOOP_NS 4000000000ull   /* test build: the reset / size loop period */
 #define UL_DETOUR_NS 1500000000ull /* test build: how long the launch render runs on the way out of 4K */
 static const char *const UL_NAMES[6] = {"as launched",        "1080 (render 1/2)",        "720 (render 1/3)",
                                         "4K output, 1080 in", "4K output, 1080 (render 1/2)", "4K output, 720 (render 1/3)"};
@@ -422,6 +424,56 @@ static void ul_poll(void)
     if (!__atomic_load_n(&g_ul_on, __ATOMIC_ACQUIRE))
         return;
     uint32_t m = g_ul_removing || g_ul_stuck ? (uint32_t)UL_KEEP : ul_switch_mode();
+    /* test build: a menu pick is taken once it has stood for UL_SETTLE_NS - scrolling 1440 -> 1080 -> 720 is one game
+     * reset, not one per step (each reset re-makes the game's full-size images; many of them hurt on a base PS5) */
+    {
+        static uint32_t raw_last = ~0u;
+        static uint64_t raw_since = 0;
+        const uint64_t now = tsc();
+        if (m != raw_last)
+        {
+            raw_last = m;
+            raw_since = now;
+        }
+        if (!g_ul_removing && !g_ul_stuck && m != g_ul_mode && TSC_NS(raw_since, now) < UL_SETTLE_NS &&
+            g_ul_mode == g_ul_applied)
+            m = g_ul_mode; /* not yet: the pick may still change */
+    }
+    /* test build experiment (folders made over FTP; off by default): /data/ps5-fg-ul-resetloop asks the game for a
+     * reset every UL_LOOP_NS with the sizes unchanged; /data/ps5-fg-ul-sizeloop alternates the launch render and 1080
+     * every UL_LOOP_NS. Does a reset cost the game something by itself, or only a change of size? */
+    {
+        static uint64_t loop_next = 0, loops = 0;
+        static bool alt = false;
+        const bool rl = sw_on("/data/ps5-fg-ul-resetloop"), sl = sw_on("/data/ps5-fg-ul-sizeloop");
+        const uint64_t now = tsc();
+        if ((rl || sl) && !g_ul_removing && !g_ul_stuck && !g_ul_req_open && g_ul_mode == g_ul_applied)
+        {
+            if (!loop_next)
+                loop_next = now + NS_TO_TSC(UL_LOOP_NS);
+            else if (now >= loop_next)
+            {
+                loop_next = now + NS_TO_TSC(UL_LOOP_NS);
+                loops++;
+                if (sl)
+                {
+                    alt = !alt;
+                    flog(UL_LOG, "upscale: size loop #%llu -> %s\n", (unsigned long long)loops,
+                         ul_name(alt ? UL_1080 : UL_KEEP));
+                }
+                else
+                {
+                    flog(UL_LOG, "upscale: reset loop #%llu (sizes unchanged: %s)\n", (unsigned long long)loops,
+                         ul_name(g_ul_applied));
+                    (void)ul_request_reset("reset loop (same sizes)", true);
+                }
+            }
+        }
+        else if (!rl && !sl)
+            loop_next = 0;
+        if (sl)
+            m = alt ? UL_1080 : UL_KEEP;
+    }
     /* test build (2026-12-03, base PS5): from 4K output straight to a lower render at 1440p output, the distance stays
      * hazy until the game restarts (some post-chain image is not re-made right in that one step; 720 / 1080 / native
      * afterwards do not fix it). From 4K to the launch render first, then the lower render, it is clear. So: a 4K mode
