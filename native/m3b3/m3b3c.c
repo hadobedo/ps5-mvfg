@@ -481,6 +481,21 @@ dyn_done:
         out("ABORT: SetFlip GOT in an unexpected state (%#lx)\nm3b2c: done\n", (unsigned long)cur);
         return 1;
     }
+    /* GTAVI Unlock FPS's own frame generation (fg=1) also hooks sceVideoOutSubmitFlip (GOT 0xa3eaa70) with code in the
+     * eboot's padding. m2inj.c took RegisterBuffers2 from it; its SubmitFlip hook is put back to the system's function
+     * here, so only one frame generator touches the display (fork, 2026-12-03) */
+    {
+        const uintptr_t sfg = base + 0xa3eaa70u;
+        uint64_t v = 0;
+        if (rd(pid, sfg, &v, 8) == 0 && v >= base + 0x8f69300u && v < base + 0x8f6c000u) {
+            const char *const vl[] = {"libSceVideoOut.sprx"};
+            const uintptr_t real = lib_sym(pid, vl, 1, "sceVideoOutSubmitFlip");
+            if (real && set_got(pid, sfg, real, NULL) == 0)
+                out("SubmitFlip was hooked by another mod (%#lx: GTAVI Unlock FPS's own frame generation, fg=1?): put "
+                    "back to the system's function - set fg=0 in /data/gtavi-unlockfps/fps.txt\n",
+                    (unsigned long)v);
+        }
+    }
     const char *const kl[] = {"libkernel.sprx", "libkernel_sys.sprx", "libkernel_web.sprx"};
     const char *const lc[] = {"libc.sprx", "libSceLibcInternal.sprx", "libkernel.sprx", "libkernel_sys.sprx",
                               "libkernel_web.sprx"};

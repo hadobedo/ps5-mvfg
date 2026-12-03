@@ -147,8 +147,10 @@ static int one_mod_reserve(struct cl_range *extra, int ne) {
         while (fgets(line, sizeof(line), f)) {
             if (!strncmp(line, "refresh_hz=", 11))
                 hz60 = atoi(line + 11) == 60;
-            else if (!strncmp(line, "fg_probe=", 9))
+            else if (!strncmp(line, "fg_probe=", 9)) /* up to v1.31 */
                 fg = atoi(line + 9) != 0;
+            else if (!strncmp(line, "fg=", 3)) /* v1.32 */
+                fg = atoi(line + 3) != 0;
         }
         fclose(f);
         if (!hz60 && ne < CL_MAX_EXTRA) {
@@ -157,7 +159,7 @@ static int one_mod_reserve(struct cl_range *extra, int ne) {
         }
         if (fg && ne < CL_MAX_EXTRA) {
             extra[ne].va = MR_UNLOCKER_FG, extra[ne].len = MR_UNLOCKER_FG_LEN, ne++;
-            out("code area: kept free for GTAVI Unlock FPS's frame generation (fg_probe=1)\n");
+            out("code area: kept free for GTAVI Unlock FPS's frame generation (fg=1)\n");
         }
     }
     return ne;
