@@ -74,6 +74,7 @@ enum
     IT_LIGHTGFX, /* game patches: lighter shadows and volumetrics (LGFX_*; last, so menu_preview's digits keep their places) */
     IT_ADAPT,    /* tuning: Below 40 fps - the adaptive base fallback (30 + 1 even, or 30 + 2 with /data/ps5-fg-adapt90, when the game cannot hold 40; /data/ps5-fg-noadapt: off) */
     IT_TIMING,   /* tuning: each block right after its own frame, or a frame later (early.inc, /data/ps5-fg-late) */
+    IT_ULKEEP,   /* upscaling: the Upscaling picks kept across launches (/data/ps5-fg-upscale-keep, upscale_live.inc) */
     IT_COUNT
 };
 /* the rows' values (a row's last name, past the ones a press steps through, is shown only: switches set by hand that
@@ -221,6 +222,8 @@ static const md_item MD_IT[IT_COUNT] = {
      "If the game can't hold 40, 40→120 judders. Until it can:\n30→60 even; 30→90 more frames, a bit uneven. At once."},
     {"◷", "Frame timing", 2, {"EARLY", "LATE"},
      "EARLY: one frame less lag. LATE: a frame of buffer that\nsmooths dips. MOTION and FSR3. Applies at once."},
+    {"↻", "Keep after restart", 2, {"OFF", "ON"},
+     "ON: these picks come back each launch (one short hitch\nonce loaded). Hazy distance after a change? Restart."},
 };
 /* the Render resolution row's values, the highest first: the row starts at the one the game launched with */
 static const char *const MD_RENDER_VALS[3] = {"1440P", "1080P", "720P"};
@@ -385,11 +388,12 @@ static void md_build_pages(const md_state &s)
     md_page_set(2, PATCHES, (int)(sizeof(PATCHES) / sizeof(PATCHES[0])), s);
     /* no Render resolution row without the live render resolution in this session (another upscaler, or the hook
      * could not go in) */
-    int up[3], m = 0;
+    int up[4], m = 0;
     up[m++] = IT_UPSCALER;
     up[m++] = IT_OUTPUT;
     if (s.render_top >= 0)
         up[m++] = IT_RENDER;
+    up[m++] = IT_ULKEEP;
     md_page_set(4, up, m, s);
 }
 /* the row an item is on (-1: not on that page now) */

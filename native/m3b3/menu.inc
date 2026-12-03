@@ -957,6 +957,7 @@ static void menu_read_switches(void)
     g_ival[IT_ANTILAG] = flag_on("antilag") ? 1 : 0;
     g_ival[IT_ADAPT] = flag_on("noadapt") ? 2 : flag_on("adapt90") ? 1 : 0;
     g_ival[IT_TIMING] = flag_on("late") ? 1 : 0;
+    g_ival[IT_ULKEEP] = flag_on("upscale-keep") ? 1 : 0;
     g_ival[IT_OVERLAY] = (flag_on("stats") ? OVL_STATS : 0) | (flag_on("patch-fpscounter") ? OVL_GAME : 0);
     g_ival[IT_BLUR] = flag_on("patch-noblur") ? BLUR_OFF : BLUR_ON;
     g_ival[IT_SKIPINTRO] = flag_on("patch-skipintro") ? 1 : 0;
@@ -1031,6 +1032,7 @@ static void menu_write_switches(void)
     flag_set("noadapt", g_ival[IT_ADAPT] == 2);   /* live: adapt_poll reads /data/ps5-fg-noadapt */
     flag_set("adapt90", g_ival[IT_ADAPT] == 1);   /* live: the floor keeps 2 generated (poll_live_switches) */
     flag_set("late", g_ival[IT_TIMING] == 1);     /* live: early_poll reads /data/ps5-fg-late */
+    flag_set("upscale-keep", g_ival[IT_ULKEEP] == 1); /* read at the next launch (ul_start_native) */
     flag_set("stats", (g_ival[IT_OVERLAY] & OVL_STATS) != 0); /* at once (the menu thread follows the value) */
     /* the game patches: the one payload applies them at the next launch (native/one/patches.inc). GPU memory and the
      * close game fix are no menu rows any more: GPU memory goes on by itself where it is needed, the close fix is on
@@ -1776,7 +1778,7 @@ static void menu_install(void)
     g_menu_dms_mib = dms >> 20;
     g_menu_model = dms < (INT64_C(8) << 30) ? 0 : dms < (INT64_C(13056) << 20) ? 1 : 2; /* as native/one/patches.inc */
 #if G6_MVVIEW
-    ul_start_native(); /* upscale_live.inc: the Upscaling rows start native each launch (before they are read) */
+    ul_start_native(); /* upscale_live.inc: the Upscaling rows start native each launch unless Keep after restart (before they are read) */
 #endif
     menu_read_switches();
     g_menu_facts_hdr = menu_hdr_now(), g_menu_facts_120 = menu_screen_120();

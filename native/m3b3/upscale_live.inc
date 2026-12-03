@@ -59,6 +59,7 @@
 #define UL_FLAG_720 "/data/ps5-fg-render-720"
 /* 4K output with GAME TAA, switched through the game's reset like the render (point 1 above) */
 #define UL_FLAG_OUT4K "/data/ps5-fg-output-4k"
+#define UL_FLAG_KEEP "/data/ps5-fg-upscale-keep" /* the menu's Keep after restart: no ul_start_native clearing */
 #define UL_POST_1440 0x3f2aaaabu /* 2/3: the game's own post-chain scale */
 #define UL_POST_4K 0x3f800000u   /* 1.0 */
 #define UL_LOG "/data/ps5-framegen-logs/ps5-worker.txt"
@@ -289,6 +290,13 @@ static void ul_start_native(void)
     static int done = 0;
     if (__atomic_exchange_n(&done, 1, __ATOMIC_ACQ_REL))
         return;
+    if (sw_on(UL_FLAG_KEEP)) /* Keep after restart: the picks stay; ul_poll takes them once the renderer is up */
+    {
+        flog(UL_LOG, "upscale: Keep after restart ON: Upscaler %s, output %s, render %s from the last session\n",
+             sw_on(UL_FLAG_TAA) ? "GAME TAA" : "OFF", sw_on(UL_FLAG_OUT4K) ? "4K" : "1440p",
+             sw_on(UL_FLAG_720) ? "720" : sw_on(UL_FLAG_1080) ? "1080" : "as launched");
+        return;
+    }
     sw_set(UL_FLAG_TAA, false);
     sw_set(UL_FLAG_OUT4K, false);
     sw_set(UL_FLAG_1080, false);
