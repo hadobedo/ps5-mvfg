@@ -13,6 +13,8 @@ unsigned one_reghook_len(void);    /* part_m2inj.c */
 unsigned one_reghook_entry_len(void); /* part_m2inj.c: the registration hook, the blob's first part */
 unsigned one_hook2_len(void);      /* part_m2inj.c: the second allocator's hook, its second part */
 unsigned one_threadblob_len(void); /* part_m3b3c.c */
+unsigned one_reghook_len(void);               /* part_m2inj.c */
+const unsigned char *one_reghook_bytes(void); /* part_m2inj.c */
 #define CL_STUBS_LEN (VA_STUB_PSSR - VA_STUB + STUB_LEN) /* both stubs, one after the other */
 
 static int g_cl_pid = -1, g_cl_ok = 0;
@@ -292,6 +294,27 @@ uintptr_t one_cave_thread(int pid, uintptr_t base) {
         for (uint32_t k = i; k < n && k < i + 16; k++)
             out(" %02x", now[k]);
         out(")\n");
+        /* our own launch hook's bytes, carried on from its place before the loader's (the blob in one piece from
+         * there): a page-crossing write that spilled (a base PS5 at 13.20). The place is still ours: used. */
+        {
+            const uint32_t off = g_cl[1].va - g_cl[0].va, bl = one_reghook_len();
+            const unsigned char *b = one_reghook_bytes();
+            uint32_t k = 0, same = 0;
+            if (g_cl[1].va > g_cl[0].va && off < bl) {
+                for (; k < n; k++) {
+                    const uint8_t want_b = off + k < bl ? b[off + k] : 0;
+                    if (now[k] == want_b || (libc && g_lt_claimed && now[k] == ((k & 1) ? 0x0b : 0x0f)))
+                        same++;
+                    else if (off + k < bl)
+                        break; /* (the 8-byte placeholder patched to the data address differs: rare, refused) */
+                }
+            }
+            if (k == n && same == n) {
+                out("code area: those are our own launch hook's bytes (a write that crossed into the next page "
+                    "carried on): the place is still ours - used\n");
+                return g_cl_at + g_cl[1].va;
+            }
+        }
         return libc ? one_cave_eboot_loader((pid_t)pid, base) : 0;
     }
     return g_cl_at + g_cl[1].va;

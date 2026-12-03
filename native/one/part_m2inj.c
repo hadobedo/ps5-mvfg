@@ -24,3 +24,6 @@ unsigned one_reghook_entry_len(void) {
 }
 unsigned one_hook2_len(void);
 unsigned one_hook2_len(void) { return reghook_blob_len > REG_HOOK2_OFF ? reghook_blob_len - REG_HOOK2_OFF : 0; }
+/* the blob's bytes, for cave.inc: telling our own launch hook's bytes from another tool's */
+const unsigned char *one_reghook_bytes(void);
+const unsigned char *one_reghook_bytes(void) { return reghook_blob; }
