@@ -32,7 +32,7 @@
 #define VA_REG_GOT 0xa3eaa28u
 #define VA_CAVE 0x8f6a000u
 #define VA_CAVE_END 0x8f6c000u
-#define VA_DATA REG_DATA_VA /* reg_shared: frame generation's .bss slice (reg_shared.h) */
+#define VA_DATA REG_DATA_VA_MAIN /* reg_shared (reg_shared.h); the one payload decides per launch (M2INJ_DATA) */
 #define VA_EBOOT_END 0xe7c8000u
 #define BUF_BYTES 33423360ULL
 /* NBUF = how many of OUR buffers we append to the game's 2 (total registered = 2 + NBUF). 4 is the
@@ -275,6 +275,15 @@ static uintptr_t lib_sym(pid_t pid, const char *const *libs, int nlibs, const ch
 /* the one payload (native/one) defines this: 1 = the game's code is the build these addresses are for */
 int M2INJ_VERIFY(int pid, uintptr_t base);
 #endif
+#ifdef M2INJ_DATA
+/* the one payload (native/one cave.inc, v0.7) defines this: reg_shared's runtime address for this launch's layout */
+uintptr_t M2INJ_DATA(int pid, uintptr_t base);
+#endif
+#ifdef M2INJ_CLAIM
+/* the one payload (native/one cave.inc) defines this: once the game check passed and the hook is written, mark the
+ * places of our later pieces (the module loader, the world-wait counters) as taken */
+void M2INJ_CLAIM(int pid, uintptr_t base);
+#endif
 #ifdef M2INJ_PATCH
 /* the one payload (native/one/patches.inc) defines this: apply the game patches switched on, once per new game process
  * and before anything else (the game check included); 0 = the game's code is not readable yet */
@@ -310,7 +319,12 @@ static int try_install(pid_t pid, uintptr_t *data_out) {
     /* the one payload (v0.6, cave.inc): the blob's place in the text padding, around other mods already there - its
      * usual 0x8f6a000 when free. 0 = no room left (the game check below says why and refuses). */
     const uintptr_t cave_at = M2INJ_CAVE((int)pid, base);
-    const uintptr_t cave = cave_at ? cave_at : base + VA_CAVE, data = base + VA_DATA;
+    const uintptr_t cave = cave_at ? cave_at : base + VA_CAVE;
+#ifdef M2INJ_DATA
+    const uintptr_t data = M2INJ_DATA((int)pid, base); /* this launch's data layout (cave.inc, v0.7) */
+#else
+    const uintptr_t data = base + VA_DATA;
+#endif
 #else
     const uintptr_t cave = base + VA_CAVE, data = base + VA_DATA;
 #endif
@@ -436,9 +450,7 @@ static int try_install(pid_t pid, uintptr_t *data_out) {
 #endif
 #ifdef M2INJ_HOOK2_AT
     /* the registration hook's code (the blob up to hook2, without its padding) at cave, hook2 at its own place */
-    unsigned entry_len = REG_HOOK2_OFF < reghook_blob_len ? REG_HOOK2_OFF : reghook_blob_len;
-    while (entry_len > 0 && (blob[entry_len - 1] == 0x00 || blob[entry_len - 1] == 0xcc))
-        entry_len--;
+    const unsigned entry_len = REGHOOK_ENTRY_LEN; /* reghook.ld's reg_entry_end (build.sh) */
     if (wr(pid, data, &s, sizeof(s)) != 0 || wr(pid, cave, blob, entry_len) != 0 ||
         (hook2_at && wr(pid, hook2_at, blob + REG_HOOK2_OFF, reghook_blob_len - REG_HOOK2_OFF) != 0)) {
 #else
@@ -447,6 +459,9 @@ static int try_install(pid_t pid, uintptr_t *data_out) {
         g_why = "writing the hook into the game failed";
         return 0;
     }
+#ifdef M2INJ_CLAIM
+    M2INJ_CLAIM((int)pid, base);
+#endif
     if (set_got(pid, got, cave) != 0) {
         g_why = "pointing RegisterBuffers2 at the hook failed";
         return 0;

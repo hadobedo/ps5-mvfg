@@ -42,7 +42,10 @@ int m3b3c_main(void);
 
 #define TITLE_ID "PPSA38500"
 #define AUTHID_DEBUGGER UINT64_C(0x4800000000010003)
-#define VA_REG_DATA REG_DATA_VA           /* m2inj's reg_shared (frame generation's .bss slice) */
+/* v0.7: frame generation's data in one of two layouts (m2r/reg_shared.h): main's, or the .bss slice below VI-Patch's
+ * state when another code mod is installed. cave.inc decides once a game process (one_layout), before any write. */
+static int g_lay_mods = 0; /* 1 = beside other code mods */
+#define VA_REG_DATA (g_lay_mods ? REG_DATA_VA : REG_DATA_VA_MAIN)       /* m2inj's reg_shared */
 #define VA_APPLY_SLOT (0xa34c4e0u + 13u * 8u)      /* the fallback upscaler's vtable, slot 13 = apply (mvview.inc) */
 #define VA_APPLY_ORIG 0x62eae60u
 #define VA_APPLY_SLOT_PSSR (0xa34c440u + 13u * 8u) /* PSSR upscaler's vtable, slot 13 = apply (mvview.inc) */
@@ -50,9 +53,11 @@ int m3b3c_main(void);
 #define VA_STUB 0x8f6af80u                         /* fallback counting stub in the cave's gap after the reghook blob (0x8f6a000 + 3877 bytes; m2r/build.sh checks it ends before here) */
 #define VA_STUB_PSSR 0x8f6afa0u                    /* PSSR counting stub in the cave's gap */
 #define VA_STUB_END 0x8f6b000u                     /* m3b3c's threadblob starts here */
-#define VA_ALLOC_DATA ALLOC_DATA_VA       /* m3b3c's alloc_shared */
+#define VA_ALLOC_DATA (g_lay_mods ? ALLOC_DATA_VA : ALLOC_DATA_VA_MAIN) /* m3b3c's alloc_shared */
 #define VA_EBOOT_END 0xe7c8000u
-#define VA_COUNT 0xe7c55f8u               /* the stubs' call counter, between the published inputs and reg_shared */
+#define VA_COUNT_MODS 0xe7c55f8u          /* the stubs' call counter beside other mods: between the published inputs and reg_shared */
+#define VA_COUNT_MAIN (VA_EBOOT_END - 8u) /* main's: the image's last 8 bytes, past both structs */
+#define VA_COUNT (g_lay_mods ? VA_COUNT_MODS : VA_COUNT_MAIN)
 #define LOG_PATH "/data/ps5-framegen-logs/ps5-fg-loader.txt"
 #define LOG_PREV "/data/ps5-framegen-logs/ps5-fg-loader-prev.txt" /* the last report, kept when a new one starts (a crash before the module
                                                    * loaded leaves its code-area lines there) */
@@ -95,10 +100,13 @@ int m3b3c_main(void);
 #define WORLD_SAMPLES 10    /* in a row: 5 s of world */
 #define WORLD_MAX_S (30 * 60)
 
-/* frame generation's data stays in the .bss slice below VI-Patch's state (0xe7c6000..): counter, reg_shared, alloc_shared */
-_Static_assert(VA_COUNT + 8u <= VA_REG_DATA, "the stub counter overlaps reg_shared");
-_Static_assert(VA_REG_DATA + sizeof(struct reg_shared) <= VA_ALLOC_DATA, "reg_shared overlaps alloc_shared");
-_Static_assert(VA_ALLOC_DATA + sizeof(struct alloc_shared) <= 0xe7c6000u, "alloc_shared runs into VI-Patch's state");
+/* beside other mods, the data stays in the .bss slice below VI-Patch's state (0xe7c6000..): counter, reg_shared, alloc_shared */
+_Static_assert(VA_COUNT_MODS + 8u <= REG_DATA_VA, "the stub counter overlaps reg_shared");
+_Static_assert(REG_DATA_VA + sizeof(struct reg_shared) <= ALLOC_DATA_VA, "reg_shared overlaps alloc_shared");
+_Static_assert(ALLOC_DATA_VA + sizeof(struct alloc_shared) <= 0xe7c6000u, "alloc_shared runs into VI-Patch's state");
+/* main's layout: reg_shared, alloc_shared, then the counter in the image's last 8 bytes */
+_Static_assert(REG_DATA_VA_MAIN + sizeof(struct reg_shared) <= ALLOC_DATA_VA_MAIN, "reg_shared overlaps alloc_shared");
+_Static_assert(ALLOC_DATA_VA_MAIN + sizeof(struct alloc_shared) <= VA_COUNT_MAIN, "alloc_shared overlaps the counter");
 #define STUB_LEN 27u /* movabs r11, counter (10) + lock inc [r11] (4) + movabs r11, orig (10) + jmp r11 (3) */
 _Static_assert(VA_STUB + STUB_LEN <= VA_STUB_PSSR && VA_STUB_PSSR + STUB_LEN <= VA_STUB_END,
                "stubs do not fit the cave gap");
@@ -347,7 +355,9 @@ static int install_count_stub(pid_t pid, uintptr_t stub, uintptr_t count, uintpt
         out("could not read the cave gap at %#lx: stopping\n", (unsigned long)stub);
         return -1;
     }
-    for (size_t i = 1; i < sizeof(gap); i++)
+    /* empty padding, or our own claim from the launch hook (cave.inc, libc.prx's tail) */
+    const int claimed = (g_lt_claimed & 2) && cl_is_claim(gap, sizeof(gap));
+    for (size_t i = 1; i < sizeof(gap) && !claimed; i++)
         if (gap[i] != gap[0]) {
             out("the cave gap at %#lx is not empty padding: stopping\n", (unsigned long)stub);
             return -1;

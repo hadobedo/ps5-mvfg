@@ -60,8 +60,11 @@ extern const unsigned char _binary_lossless_bin_end[];
 #define VA_SF_GOT 0xa3eb6c0u
 #define VA_CAVE 0x8f6b000u
 #define VA_CAVE_END 0x8f6c000u
-#define VA_DATA ALLOC_DATA_VA /* alloc_shared: frame generation's .bss slice (alloc_shared.h) */
-#define VA_REG_DATA REG_DATA_VA /* the reghook's reg_shared (m2r), for the pre-allocated module region */
+/* alloc_shared and the reghook's reg_shared (main's places; the one payload decides per launch: M3B3C_DATA / M3B3C_REG) */
+#ifdef M3B3C_DATA
+uintptr_t M3B3C_DATA(int pid, uintptr_t base);
+uintptr_t M3B3C_REG(int pid, uintptr_t base);
+#endif
 #define VA_EBOOT_END 0xe7c8000u
 #define THREAD_ENTRY_OFF 0x400u
 #define MARKER_PATH "/data/ps5-framegen-logs/ps5-lsfg-ok.txt"
@@ -467,13 +470,18 @@ dyn_done:
 #ifdef M3B3C_CAVE
     /* the one payload (v0.6, cave.inc): the threadblob's place in the text padding, chosen at the launch hook around
      * other mods already there (its usual 0x8f6b000 when free) and checked again here: still all zero */
-    const uintptr_t cave = M3B3C_CAVE((int)pid, base), data = base + VA_DATA;
+    const uintptr_t cave = M3B3C_CAVE((int)pid, base);
     if (!cave) {
         out("ABORT: no free place for the module loader in the game's code area (see the code area lines)\nm3b2c: done\n");
         return 1;
     }
 #else
-    const uintptr_t cave = base + VA_CAVE, data = base + VA_DATA;
+    const uintptr_t cave = base + VA_CAVE;
+#endif
+#ifdef M3B3C_DATA
+    const uintptr_t data = M3B3C_DATA((int)pid, base), reg = M3B3C_REG((int)pid, base); /* this launch's layout */
+#else
+    const uintptr_t data = base + ALLOC_DATA_VA_MAIN, reg = base + REG_DATA_VA_MAIN;
 #endif
     uint64_t cur = 0;
     rd(pid, got, &cur, 8);
@@ -547,6 +555,7 @@ dyn_done:
     memset(&s, 0, sizeof(s));
     s.magic = A_MAGIC;
     s.orig_setflip = cur;
+    s.reg_shared_addr = reg; /* the module reads reg_shared there (v0.7: its place depends on the launch's layout) */
     s.fn_create = create;
     s.fn_usleep = usleep_fn;
     s.fn_mmap = mmap_fn;
@@ -641,7 +650,7 @@ dyn_done:
      * searchEnd = dms, after the game's 6.2 GiB block exists. */
     {
         struct reg_shared rs;
-        if (rd(pid, base + VA_REG_DATA, &rs, sizeof(rs)) == 0 && rs.magic == REG_MAGIC) {
+        if (rd(pid, reg, &rs, sizeof(rs)) == 0 && rs.magic == REG_MAGIC) {
             s.dms = (uint64_t)rs.dms;
             if (rs.mod_region != 0 && rs.mod_region_bytes >= total_size) {
                 s.alloc_pre = rs.mod_region;

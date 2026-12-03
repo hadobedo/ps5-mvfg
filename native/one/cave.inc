@@ -13,7 +13,6 @@ unsigned one_reghook_len(void);    /* part_m2inj.c */
 unsigned one_reghook_entry_len(void); /* part_m2inj.c: the registration hook, the blob's first part */
 unsigned one_hook2_len(void);      /* part_m2inj.c: the second allocator's hook, its second part */
 unsigned one_threadblob_len(void); /* part_m3b3c.c */
-unsigned one_reghook_len(void);               /* part_m2inj.c */
 const unsigned char *one_reghook_bytes(void); /* part_m2inj.c */
 #define CL_STUBS_LEN (VA_STUB_PSSR - VA_STUB + STUB_LEN) /* both stubs, one after the other */
 
@@ -36,24 +35,33 @@ static uintptr_t g_cl_at = 0; /* what g_cl[k].va counts from: the eboot's base, 
 static const uint8_t LT_TAIL16[16] = {0x2b, 0xe4, 0x07, 0x00, 0x01, 0x89, 0xd8, 0x5b,
                                       0x41, 0x5e, 0x5d, 0xc3, 0x31, 0xdb, 0xeb, 0xf5};
 _Static_assert(LT_PAGE_END - LT_TEXT_END >= 0x2400u, "libc tail");
-/* The module loader is written only at the world, the other pieces at the launch hook. On a base PS5 at 13.60 (a
- * tester's log, 2026-12-02) something wrote into the loader's still-empty place in between (another tool taking the
- * first free bytes after our hooks): "no longer empty", and frame generation did not start. So the place is claimed
- * at the launch hook with ud2 (0f 0b: traps if ever run, and no zero run for another tool to take), and one_cave_thread
- * accepts that pattern. If it is overwritten anyway, the loader goes in the eboot padding instead (it is reached
+/* The module loader and the world-wait counters are written later than the launch hook (at the world). On a base PS5
+ * at 13.60 (a tester's log, 2026-12-02) something wrote into the loader's still-empty place in between (another tool
+ * taking the first free bytes after our hooks): "no longer empty", and frame generation did not start. So both places
+ * are claimed with ud2 (0f 0b: traps if ever run, and no zero run for another tool to take) as soon as the game check
+ * has passed and the launch hook is written (one_cave_claim, m2inj); one_cave_thread and the counters accept that
+ * pattern. If the loader's place is overwritten anyway, the loader goes in the eboot padding instead (it is reached
  * through the SetFlip GOT slot, so it can sit anywhere). */
-static int g_lt_claimed = 0;
-static void lt_claim(pid_t pid) {
+static int g_lt_claimed = 0; /* bit 1: the loader's place, bit 2: the counters' */
+static int cl_is_claim(const uint8_t *b, uint32_t n) {
+    for (uint32_t i = 0; i < n; i++)
+        if (b[i] != ((i & 1) ? 0x0b : 0x0f))
+            return 0;
+    return 1;
+}
+static int lt_claim_piece(pid_t pid, const struct cl_piece *p) {
     uint8_t mark[64];
     for (int i = 0; i < 64; i += 2)
         mark[i] = 0x0f, mark[i + 1] = 0x0b;
-    const struct cl_piece *p = &g_cl[1];
     int ok = 1;
     for (uint32_t o = 0; ok && o < p->len; o += 64)
         ok = wr(pid, g_cl_at + p->va + o, mark, p->len - o < 64 ? p->len - o : 64) == 0;
-    g_lt_claimed = ok;
-    if (!ok)
-        out("code area: could not claim the module loader's place in " LT_MOD " at the launch hook (it stays empty)\n");
+    return ok;
+}
+/* 1 = the game's modules are all loaded (its RegisterBuffers2 GOT slot is bound outside the eboot) */
+static int lt_linked(pid_t pid, uintptr_t base) {
+    uint64_t got = 0;
+    return rd(pid, base + LT_GOT_RB, &got, 8) == 0 && got && !(got >= base && got < base + 0x10000000u);
 }
 /* 1 = placed in libc's tail; 0 = not yet (modules still loading: ask again); -1 = not usable here (eboot padding) */
 static int one_cave_libc(pid_t pid, uintptr_t base) {
@@ -64,16 +72,19 @@ static int one_cave_libc(pid_t pid, uintptr_t base) {
     }
     uint32_t h = 0;
     if (kernel_dynlib_handle(pid, LT_MOD, &h) != 0 || !h) {
-        uint64_t got = 0;
-        if (rd(pid, base + LT_GOT_RB, &got, 8) != 0 || !got || (got >= base && got < base + 0x10000000u))
+        if (!lt_linked(pid, base))
             return 0; /* not linked yet: the game's libc.prx may still come */
         out("code area: the game has no " LT_MOD ": the eboot padding\n");
         return -1;
     }
     const uintptr_t lb = (uintptr_t)kernel_dynlib_mapbase_addr(pid, h);
     static uint8_t tail[16 + (LT_PAGE_END - LT_TEXT_END)];
-    if (!lb || rd(pid, lb + LT_TEXT_END - 16, tail, sizeof(tail)) != 0)
-        return 0;
+    if (!lb || rd(pid, lb + LT_TEXT_END - 16, tail, sizeof(tail)) != 0) {
+        if (!lt_linked(pid, base))
+            return 0; /* still loading: ask again */
+        out("code area: " LT_MOD "'s code cannot be read: the eboot padding\n");
+        return -1;
+    }
     if (memcmp(tail, LT_TAIL16, 16) != 0) {
         out("code area: " LT_MOD " is another build than this payload knows: the eboot padding\n");
         return -1;
@@ -103,7 +114,6 @@ static int one_cave_libc(pid_t pid, uintptr_t base) {
     }
     g_cl_at = lb;
     g_cl_pad = 0;
-    lt_claim(pid);
     out("code area: frame generation's code goes at the end of the game's " LT_MOD " (base %#lx), clear of the eboot "
         "padding other mods use:\n", (unsigned long)lb);
     for (int i = 0; i < 4; i++)
@@ -123,8 +133,11 @@ static int one_mod_reserve(struct cl_range *extra, int ne) {
             if (!eq || line[0] == '#')
                 continue;
             *eq = 0;
-            if (atoi(eq + 1) != 0)
-                snprintf(on[non++], sizeof(on[0]), "%s", line);
+            if (atoi(eq + 1) != 0) {
+                const size_t n = strnlen(line, sizeof(on[0]) - 1); /* a longer key matches no feature anyway */
+                memcpy(on[non], line, n);
+                on[non++][n] = 0;
+            }
         }
         fclose(f);
         for (size_t k = 0; k < MR_NVIPATCH && ne < CL_MAX_EXTRA; k++) {
@@ -165,12 +178,52 @@ static int one_mod_reserve(struct cl_range *extra, int ne) {
     return ne;
 }
 
+/* v0.7, once a game process: which layout this launch uses (m2r/reg_shared.h). Beside other code mods - VI-Patch or
+ * GTAVI Unlock FPS installed (their settings files, or VI-Patch's code already in the padding: a game package with its
+ * fixes baked in) - our code goes in libc.prx's tail and our data below VI-Patch's state; otherwise everything stays
+ * where main puts it (the eboot padding, reg_shared at 0xe7c6000). The 30->60 build always keeps main's: its pinned
+ * module reads reg_shared at 0xe7c6000. Test switch /data/ps5-fg-cave-libc: beside other mods even without one. */
+static int g_lay_pid = -1;
+static int lay_baked_vipatch(pid_t pid, uintptr_t base) {
+    static uint8_t area[CL_HI - CL_LO];
+    if (rd(pid, base + CL_LO, area, sizeof(area)) != 0)
+        return 0;
+    static struct cl_range found[CL_NKNOWN];
+    const char *who[CL_NKNOWN];
+    return cl_known_present(area, cl_pad_byte(area), found, (int)CL_NKNOWN, who) > 0;
+}
+static void one_layout(pid_t pid, uintptr_t base) {
+    if (g_lay_pid == (int)pid)
+        return;
+    g_lay_pid = (int)pid;
+    struct stat st;
+    const int vip = stat(MR_VIPATCH_CFG, &st) == 0 || lay_baked_vipatch(pid, base), unl = stat(MR_UNLOCKER_CFG, &st) == 0;
+    const int test = stat("/data/ps5-fg-cave-libc", &st) == 0;
+#if ONE_60
+    g_lay_mods = 0;
+    if (vip || unl)
+        out("code area: %s installed, but the 30->60 build keeps main's layout (its module reads our data at "
+            "0xe7c6000, VI-Patch's state): use the 40->120 build beside other mods\n",
+            vip ? "VI-Patch is" : "GTAVI Unlock FPS is");
+    (void)test;
+#else
+    g_lay_mods = vip || unl || test;
+    if (g_lay_mods)
+        out("code area: %s - frame generation keeps clear of other code mods (libc.prx's tail, data below VI-Patch's "
+            "state)\n", test && !vip && !unl ? "TEST /data/ps5-fg-cave-libc" : vip && unl ? "VI-Patch and GTAVI Unlock "
+            "FPS installed" : vip ? "VI-Patch installed" : "GTAVI Unlock FPS installed");
+#endif
+}
+
 /* 1 = every piece has a place in this game process (computed once a pid); 0 = no room, or the code is not readable
  * yet (then not remembered: asked again at the next try) */
 static int one_cave_compute(pid_t pid, uintptr_t base) {
     if (g_cl_pid == (int)pid)
         return g_cl_ok;
-    const int lt = one_cave_libc(pid, base);
+    if (g_cl_pid != -1 && g_cl_pid != (int)pid)
+        g_lt_claimed = 0; /* another game process: nothing of ours is claimed there yet */
+    one_layout(pid, base);
+    const int lt = g_lay_mods ? one_cave_libc(pid, base) : -1;
     if (lt == 0)
         return 0;
     if (lt == 1) {
@@ -247,6 +300,30 @@ uintptr_t one_cave_hook2(int pid, uintptr_t base);
 uintptr_t one_cave_hook2(int pid, uintptr_t base) {
     return one_cave_compute((pid_t)pid, base) && g_cl[3].va ? g_cl_at + g_cl[3].va : 0;
 }
+/* part_m2inj.c (M2INJ_CLAIM): the launch hook is written and the game check passed - claim the places of the pieces
+ * written later (libc.prx's tail only: the eboot padding keeps main's behaviour, and other mods' later pieces there are
+ * kept free by mod_reserve.h) */
+void one_cave_claim(int pid, uintptr_t base);
+void one_cave_claim(int pid, uintptr_t base) {
+    if (!one_cave_compute((pid_t)pid, base) || g_cl_at == base || g_lt_claimed)
+        return;
+    g_lt_claimed = (lt_claim_piece((pid_t)pid, &g_cl[1]) ? 1 : 0) | (lt_claim_piece((pid_t)pid, &g_cl[2]) ? 2 : 0);
+    if (g_lt_claimed != 3)
+        out("code area: could not claim %s place in " LT_MOD " at the launch hook (it stays empty)\n",
+            !(g_lt_claimed & 1) ? "the module loader's" : "the world-wait counters'");
+}
+/* part_m2inj.c / part_m3b3c.c (M2INJ_DATA / M3B3C_DATA / M3B3C_REG): our data's runtime addresses in this launch's
+ * layout (v0.7, m2r/reg_shared.h) */
+uintptr_t one_reg_data(int pid, uintptr_t base);
+uintptr_t one_reg_data(int pid, uintptr_t base) {
+    one_layout((pid_t)pid, base);
+    return base + VA_REG_DATA;
+}
+uintptr_t one_alloc_data(int pid, uintptr_t base);
+uintptr_t one_alloc_data(int pid, uintptr_t base) {
+    one_layout((pid_t)pid, base);
+    return base + VA_ALLOC_DATA;
+}
 /* part_m2inj.c / part_m3b3c.c (M2INJ_CAVE / M3B3C_CAVE): the runtime address, 0 = no room */
 uintptr_t one_cave_reghook(int pid, uintptr_t base);
 uintptr_t one_cave_reghook(int pid, uintptr_t base) {
@@ -288,7 +365,7 @@ uintptr_t one_cave_thread(int pid, uintptr_t base) {
     if (rd((pid_t)pid, g_cl_at + g_cl[1].va, now, n) != 0)
         return 0;
     for (uint32_t i = 0; i < n; i++) {
-        const uint8_t want = libc && g_lt_claimed ? ((i & 1) ? 0x0b : 0x0f) : g_cl_pad;
+        const uint8_t want = libc && (g_lt_claimed & 1) ? ((i & 1) ? 0x0b : 0x0f) : g_cl_pad;
         if (now[i] == want)
             continue;
         out("code area: the module loader's place %#x is no longer empty (written since the launch hook: at +%#x", g_cl[1].va,
@@ -305,7 +382,7 @@ uintptr_t one_cave_thread(int pid, uintptr_t base) {
             if (g_cl[1].va > g_cl[0].va && off < bl) {
                 for (; k < n; k++) {
                     const uint8_t want_b = off + k < bl ? b[off + k] : 0;
-                    if (now[k] == want_b || (libc && g_lt_claimed && now[k] == ((k & 1) ? 0x0b : 0x0f)))
+                    if (now[k] == want_b || (libc && (g_lt_claimed & 1) && now[k] == ((k & 1) ? 0x0b : 0x0f)))
                         same++;
                     else if (off + k < bl)
                         break; /* (the 8-byte placeholder patched to the data address differs: rare, refused) */

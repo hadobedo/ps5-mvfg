@@ -54,8 +54,12 @@ static const struct {
 #define MR_NVIPATCH (sizeof(MR_VIPATCH) / sizeof(MR_VIPATCH[0]))
 /* VI-Patch features its in-game menu can switch on mid-session: reserved whenever VI-Patch is installed */
 static const char *const MR_VIPATCH_LIVE[] = {"Gyro aim", "No Bloom", "Ultrawide 21:9", "Ultrawide 32:9"};
+#ifndef MR_VIPATCH_CFG /* the host test (tests/cave_inc_test.c) points these at its own files */
 #define MR_VIPATCH_CFG "/data/vi-patch/vipatch.txt"
+#endif
+#ifndef MR_UNLOCKER_CFG
 #define MR_UNLOCKER_CFG "/data/gtavi-unlockfps/fps.txt"
+#endif
 #define MR_UNLOCKER_120 0x8f69500u /* its sceVideoOutOpen wrapper (111 bytes; it scans 0x8f68000..0x8f6a000 if taken) */
 #define MR_UNLOCKER_120_LEN 0x70u
 #define MR_UNLOCKER_FG 0x8f69600u  /* its frame generation code area, to 0x8f6a000 */

@@ -58,8 +58,15 @@ int one_verify_game(int pid, uintptr_t base) {
     }
     /* v0.6: our code no longer needs the whole 8 KiB cave empty - it goes around other mods already in the game's text
      * padding (cave.inc). A module already resident is told by our shared struct's marker. */
-    uint64_t magic = 0;
-    const int resident = rd((pid_t)pid, base + VA_REG_DATA, &magic, sizeof(magic)) == 0 && magic == REG_MAGIC;
+    /* both layouts' places (v0.7, m2r/reg_shared.h): a payload of either kind may have loaded it */
+    int resident = 0;
+    {
+        const uint32_t at[2] = {REG_DATA_VA_MAIN, REG_DATA_VA};
+        for (int k = 0; k < 2 && !resident; k++) {
+            uint64_t magic = 0;
+            resident = rd((pid_t)pid, base + at[k], &magic, sizeof(magic)) == 0 && magic == REG_MAGIC;
+        }
+    }
     const int cave_ok = !resident && one_cave_compute((pid_t)pid, base);
     const int fp_ok = h == FP_HASH && mismatch == 0;
     out("game check: code fingerprint %016lx (expected %016lx), %d region(s) differ, code area %s\n",
