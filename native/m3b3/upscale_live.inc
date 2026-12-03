@@ -372,10 +372,34 @@ static bool ul_request_reset(const char *why, bool say)
 }
 
 /* with the live switches (the worker, twice a second) */
+/* test build (2026-12-03, the "blurry distance after a live switch" question): the game's texture LOD bias global
+ * (bsk193, #188: log2(render / output), -1 more with PSSR; set in the upscaler's set-up, and per frame with PSSR) is
+ * logged with the render and post-chain sizes whenever any of them changes. Read-only. */
+#define UL_LOD_BIAS (GAME_BASE + 0xe392a48ull)
+static void ul_bias_watch(void)
+{
+    static uint32_t last_bits = 0xffffffffu, last_r = 0, last_p = 0;
+    static bool first = true;
+    float bias;
+    uint32_t bits, r[2], pc[2];
+    memcpy(&bias, (const void *)(uintptr_t)UL_LOD_BIAS, 4);
+    memcpy(&bits, &bias, 4);
+    memcpy(r, (const void *)(uintptr_t)UL_G_RENDER, 8);
+    memcpy(pc, (const void *)(uintptr_t)UL_G_POST, 8);
+    if (!first && bits == last_bits && r[0] == last_r && pc[0] == last_p)
+        return;
+    first = false;
+    last_bits = bits, last_r = r[0], last_p = pc[0];
+    const double ratio = pc[0] ? (double)r[0] / (double)pc[0] : 0.0; /* log2: 1 -> 0, 0.75 -> -0.415, 0.5 -> -1, 1/3 -> -1.585 */
+    flog(UL_LOG, "lodbias: the game's texture LOD bias %.3f (%08x) | render %ux%u, post %ux%u (render/post %.3f)\n",
+         (double)bias, bits, r[0], r[1], pc[0], pc[1], ratio);
+}
+
 static void ul_poll(void)
 {
     if (!__atomic_load_n(&g_ul_ready, __ATOMIC_ACQUIRE))
         return;
+    ul_bias_watch();
     /* the Upscaler switch */
     const bool taa = sw_on(UL_FLAG_TAA);
     if (taa && !__atomic_load_n(&g_ul_on, __ATOMIC_ACQUIRE))
