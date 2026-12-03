@@ -75,6 +75,7 @@ enum
 /* a mode: the render (bits 0-3, UL_KEEP / UL_1080 / UL_720) | UL_OUT4K (4K output). At 4K the render is at
  * most 1080 (UL_KEEP there means 1080): 1440 into 4K was never run (memory) and is not offered. */
 #define UL_OUT4K 0x10u
+#define UL_DETOUR_NS 1500000000ull /* test build: how long the launch render runs on the way out of 4K */
 static const char *const UL_NAMES[6] = {"as launched",        "1080 (render 1/2)",        "720 (render 1/3)",
                                         "4K output, 1080 in", "4K output, 1080 (render 1/2)", "4K output, 720 (render 1/3)"};
 static inline const char *ul_name(uint32_t m)
@@ -425,17 +426,38 @@ static void ul_poll(void)
      * hazy until the game restarts (some post-chain image is not re-made right in that one step; 720 / 1080 / native
      * afterwards do not fix it). From 4K to the launch render first, then the lower render, it is clear. So: a 4K mode
      * goes to the launch render first (one more reset, ~1 s), and the next poll takes the mode picked. */
+    static bool detour = false;          /* on the way out of 4K through the launch render */
+    static uint64_t detour_hold_end = 0; /* the launch render runs until then: the game draws frames at it first */
     if (!g_ul_removing && !g_ul_stuck && (g_ul_applied & UL_OUT4K) && !(m & UL_OUT4K) && m != UL_KEEP)
     {
-        static uint32_t said = ~0u;
-        if (said != m)
-        {
-            said = m;
-            flog(UL_LOG, "upscale: leaving 4K output for %s: the launch render first (straight there leaves the "
-                         "distance hazy), then %s\n",
-                 ul_name(m), ul_name(m));
-        }
+        if (!detour)
+            flog(UL_LOG, "upscale: leaving 4K output for %s: the launch render first for %u ms (straight there leaves "
+                         "the distance hazy), then %s\n",
+                 ul_name(m), (unsigned)(UL_DETOUR_NS / 1000000ull), ul_name(m));
+        detour = true;
+        detour_hold_end = 0;
         m = UL_KEEP;
+    }
+    else if (detour)
+    {
+        if (m & UL_OUT4K || m == UL_KEEP || g_ul_removing || g_ul_stuck)
+            detour = false; /* the pick changed meanwhile: nothing to hold */
+        else if (g_ul_applied != UL_KEEP || g_ul_req_open)
+            m = UL_KEEP; /* the launch render's reset has not run yet */
+        else
+        {
+            const uint64_t now = tsc();
+            if (!detour_hold_end)
+                detour_hold_end = now + NS_TO_TSC(UL_DETOUR_NS);
+            if (now < detour_hold_end)
+                m = UL_KEEP;
+            else
+            {
+                detour = false;
+                flog(UL_LOG, "upscale: the launch render ran %u ms after 4K: now %s\n",
+                     (unsigned)(UL_DETOUR_NS / 1000000ull), ul_name(m));
+            }
+        }
     }
     if (m != g_ul_mode)
     {
