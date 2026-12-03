@@ -322,6 +322,21 @@ static int try_install(pid_t pid, uintptr_t *data_out) {
     *data_out = data;
     if (cur == cave)
         return 1; /* already hooked */
+    /* Another mod's hook in the eboot's code padding (fork, 2026-12-03): GTAVI Unlock FPS's own frame generation
+     * (fg=1 in /data/gtavi-unlockfps/fps.txt) hooks this same slot. Two frame generators cannot share the display,
+     * so ours takes the slot and calls the system's function (theirs is left out; m3b3c.c also undoes its SubmitFlip
+     * hook). Without this the slot looked "not linked yet" forever and frame generation never started. */
+    if (cur >= base + 0x8f69300u && cur < base + 0x8f6c000u) {
+        const char *const vl[] = {"libSceVideoOut.sprx"};
+        const uintptr_t real = lib_sym(pid, vl, 1, "sceVideoOutRegisterBuffers2");
+        if (real) {
+            out("RegisterBuffers2 was already hooked by another mod (%#lx, the eboot's code padding: GTAVI Unlock FPS's "
+                "own frame generation, fg=1?). Frame generation takes it over and calls the system's function - set "
+                "fg=0 in /data/gtavi-unlockfps/fps.txt\n",
+                (unsigned long)cur);
+            cur = real;
+        }
+    }
     if (!cur || (cur >= base && cur < base + VA_EBOOT_END)) {
         g_why = "RegisterBuffers2 is not linked yet (normal for the first moments of a launch)";
         return 0; /* GOT not linked yet */
