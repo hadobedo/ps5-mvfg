@@ -4,11 +4,12 @@
  * write later: VI-Patch's payload patches at the same launch (whoever comes second overwrote the other - our launch hook
  * landed on its FOV / Weather fix / gyro aim code), and its in-game menu switches some features on mid-session. So
  * their pieces are taken from their own settings files instead of from what happens to be written yet:
- *  - VI-Patch (github.com/ZiZc3/VI-Patch, src/patches.h at e4d809d): every feature set to 1 in /data/vi-patch/vipatch.txt,
+ *  - VI-Patch (github.com/ZiZc3/VI-Patch, src/patches.h at a65de04): every feature set to 1 in /data/vi-patch/vipatch.txt,
  *    and always (when VI-Patch is installed) the ones its in-game menu can switch on live: Gyro aim, No Bloom, Ultrawide.
  *  - GTAVI Unlock FPS (github.com/HSgod/ps5-fpsunlocker-gta6 v1.30): its 120 Hz hook unless refresh_hz=60, and its frame
  *    generation's code area with fg_probe=1.
- * Generated from VI-Patch's patches.h: the lines of each feature overlapping the padding (Custom radio: its whole cave). */
+ * Generated from VI-Patch's patches.h: the lines of each feature overlapping the padding (Custom radio: its whole cave, and its inject-mode radio code: icon hook, no-song-line cave,
+ * wave-player cave, written once the radio list is stable). */
 #pragma once
 #include <stdint.h>
 
@@ -25,6 +26,9 @@ static const struct {
     {"Gyro aim", 0x8f6bc00u, 450u},
     {"120 Hz", 0x8f6be00u, 240u},
     {"Custom radio", 0x8f6b400u, 1152u},
+    {"Custom radio", 0x8f6ae70u, 312u},
+    {"Custom radio", 0x8f6afe0u, 20u},
+    {"Custom radio", 0x8f6b9a0u, 591u},
     {"Weather fix", 0x8f6a400u, 506u},
     {"No clothing", 0x8f69580u, 378u},
     {"No clothing", 0x8f69800u, 893u},
