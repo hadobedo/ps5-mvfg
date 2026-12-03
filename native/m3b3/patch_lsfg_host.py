@@ -4,7 +4,7 @@
 4K buffer in and the generated frame out. Everything else stays GPU-only.
 Anchors must match exactly once. Run AFTER the marker patches."""
 import os as _os_stage
-STAGE = _os_stage.environ.get("G6_STAGE", "/tmp")  # where setup.sh stages the build inputs
+STAGE = (_os_stage.environ.get("G6_STAGE") or "/tmp")  # where setup.sh stages the build inputs
 import sys
 
 def patch(src, subs):

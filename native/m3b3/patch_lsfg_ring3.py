@@ -14,7 +14,7 @@ the moment the game has rendered it.
 Run on the /tmp work copy after the other LSFG patches (setup.sh, G6_MULTIGEN=1). Anchors must match exactly once.
 """
 import os as _os_stage
-STAGE = _os_stage.environ.get("G6_STAGE", "/tmp")  # where setup.sh stages the build inputs
+STAGE = (_os_stage.environ.get("G6_STAGE") or "/tmp")  # where setup.sh stages the build inputs
 import sys
 
 TAG = "the game ring3"

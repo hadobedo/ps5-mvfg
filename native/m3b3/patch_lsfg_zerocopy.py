@@ -10,7 +10,7 @@ in lsfg::g_bind_frames / g_bind_outputs before Backend::Create):
 Unset slots keep the old images (VMA, host-visible), so the module can fall back.
 Run AFTER patch_lsfg_host.py and patch_lsfg_output_tiled.py on the /tmp work copy."""
 import os as _os_stage
-STAGE = _os_stage.environ.get("G6_STAGE", "/tmp")  # where setup.sh stages the build inputs
+STAGE = (_os_stage.environ.get("G6_STAGE") or "/tmp")  # where setup.sh stages the build inputs
 import sys
 
 
