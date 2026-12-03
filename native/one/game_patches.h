@@ -473,6 +473,17 @@ static const struct gp_line gp_l20[] = {
     {0x01d6c03c, 8, gp_o20_5, gp_n20_5},
     {0x0a2c9f08, 4, gp_o20_6, gp_n20_6},
 };
+static const uint8_t gp_o21_0[] = {0x8b, 0x83, 0x64, 0x0c, 0x00, 0x00};
+static const uint8_t gp_n21_0[] = {0xb8, 0x01, 0x00, 0x00, 0x00, 0x90};
+static const uint8_t gp_o21_1[] = {0x8b, 0x83, 0xa8, 0x0d, 0x00, 0x00};
+static const uint8_t gp_n21_1[] = {0x31, 0xc0, 0x90, 0x90, 0x90, 0x90};
+static const uint8_t gp_o21_2[] = {0x8b, 0x83, 0xa4, 0x0d, 0x00, 0x00};
+static const uint8_t gp_n21_2[] = {0x31, 0xc0, 0x90, 0x90, 0x90, 0x90};
+static const struct gp_line gp_l21[] = {
+    {0x04374417, 6, gp_o21_0, gp_n21_0},
+    {0x043741b9, 6, gp_o21_1, gp_n21_1},
+    {0x043741c5, 6, gp_o21_2, gp_n21_2},
+};
 static const struct gp_patch GP_PATCHES[] = {
     {"fps-unlock", "60 FPS", 3, gp_l0},
     {"fps-full", "Full refresh (60 Hz: 60 cap, 120 Hz: uncapped)", 6, gp_l1},
@@ -495,7 +506,8 @@ static const struct gp_patch GP_PATCHES[] = {
     {"fov-120", "Field of view 120 %", 7, gp_l18},
     {"fov-130", "Field of view 130 %", 7, gp_l19},
     {"fov-140", "Field of view 140 %", 7, gp_l20},
+    {"lightgfx", "Lighter shadows and volumetrics (base PS5 headroom)", 3, gp_l21},
 };
-#define GP_COUNT 21
+#define GP_COUNT 22
 #define GP_LINE_MAX 506 /* the longest line, bytes */
 #define GP_NLINES_MAX 44 /* the most lines of one patch */
