@@ -217,7 +217,7 @@ static const md_item MD_IT[IT_COUNT] = {
      "Paces controller input just before GPU/frame deadlines\n(-11 to -20 ms latency, no FPS drop). Applies at once."},
     {"☀", "Lighter shadows", 3, {"AUTO", "ON", "OFF"},
      "Simpler shadows & fog: GPU time for frame generation.\nAUTO: on for a base PS5, off on a Pro. Next launch."},
-    {"◷", "Below 40 fps", 3, {"30→60", "30→90", "STAY 40→120"},
+    {"↻", "Below 40 fps", 3, {"30→60", "30→90", "STAY 40→120"},
      "If the game can't hold 40, 40→120 judders. Until it can:\n30→60 even; 30→90 more frames, a bit uneven. At once."},
     {"◷", "Frame timing", 2, {"EARLY", "LATE"},
      "EARLY: one frame less lag. LATE: a frame of buffer that\nsmooths dips. MOTION and FSR3. Applies at once."},
