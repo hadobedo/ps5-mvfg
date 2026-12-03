@@ -219,6 +219,9 @@ static int game_check(pid_t pid, uintptr_t base) {
             {0x8f6a400, 506, "VI-Patch Weather fix"},
             {0x8f6b880, 79, "VI-Patch Unlock hidden settings (payload)"},
             {0x8f6bfa8, 80, "VI-Patch FOV (payload)"},
+            {0x8f6ae70, 312, "VI-Patch Custom radio icon hook"},
+            {0x8f6afe0, 20, "VI-Patch Custom radio no-song-line cave"},
+            {0x8f6b9a0, 591, "VI-Patch Custom radio wave-player cave"},
         };
         static uint8_t cave[FP_CAVE_LEN];
         if (rd(pid, base + FP_CAVE_VA, cave, sizeof(cave)) == 0) {
@@ -463,7 +466,7 @@ int main(void) {
     const int gc = game_check(pid, base);
     out("  -> %s\n", gc ? "PASS: this is the build the addresses are for"
                         : "DIFFERS: the payload logs it and continues (each write is checked against its own original "
-                          "bytes; the code cave must be empty)");
+                          "bytes; the code area must have room for ours)");
     notify("fwprobe: game detected, game check %s.\nLoad your save into the world - about %d s left.",
            gc ? "PASS" : "differs", WATCH_S);
     {

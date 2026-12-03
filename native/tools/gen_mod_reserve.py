@@ -13,7 +13,9 @@ rows = []
 for m in re.finditer(r'\{"([^"]+)", \d+, [^,]+, (g[A-Za-z0-9_]+)\}', g):
     rs = [r for r in table(m.group(2)) if r[0] < HI and r[0] + r[1] > LO]
     if m.group(1) == 'Custom radio':
-        rs = [(0x8f6b400, 0x480)]
+        # its whole asm cave, and the inject-mode radio's code (vipatch.c, written once the radio list is stable, after
+        # our code is placed): icon hook (radioinject/icon.ld), the no-song-line cave, the wave-player cave (ri.c)
+        rs = [(0x8f6b400, 0x480), (0x8f6ae70, 312), (0x8f6afe0, 20), (0x8f6b9a0, 591)]
     rows += ['    {"%s", %#xu, %du},' % (m.group(1), va, n) for va, n in rs]
 old = open(outp).read()
 a = old.index('} MR_VIPATCH[] = {\n') + len('} MR_VIPATCH[] = {\n'); b = old.index('\n};', a)
