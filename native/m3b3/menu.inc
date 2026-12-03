@@ -803,6 +803,7 @@ static bool menu_hz_wanted(void)
 }
 /* a Generator value that can run now: without LSFG (no valid Lossless.dll) LSFG runs as MOTION -
  * what the module does with those switches then (mvfg.inc), so the menu shows what runs */
+static int g_gen_read = -1; /* the Generator as the switches gave it (what runs): menu_write_switches compares */
 static int menu_gen_runs(int gen)
 {
     if (g_lsfg_avail)
@@ -820,6 +821,7 @@ static void menu_read_switches(void)
     g_ival[IT_GEN] = flag_on("lsfg") ? GEN_LSFG : GEN_MOTION; /* MOTION unless /data/ps5-fg-lsfg (mvfg.inc) */
 #endif
     g_ival[IT_GEN] = menu_gen_runs(g_ival[IT_GEN]);
+    g_gen_read = g_ival[IT_GEN];
     g_ival[IT_RCAS] = flag_on("rcas-high") ? 3 : flag_on("rcas-med") ? 2 : flag_on("rcas-low") ? 1 : 0;
     g_ival[IT_COLOR] = flag_on("color-cinema") ? 3 : flag_on("color-vivid") ? 2 : flag_on("color-subtle") ? 1 : 0;
     const bool always = flag_on("hudalways"), soft = flag_on("nohudmask"); /* DETECT unless hudalways (mvfg.inc) */
@@ -864,7 +866,9 @@ static void menu_write_switches(void)
     flag_set("fsr3", gen == GEN_FSR3); /* FSR3 needs no Lossless.dll: written either way */
     flag_set("hybrid", false); /* the hybrid is gone (2026-12-03): an old switch is cleared */
 #endif
-    if (g_lsfg_avail) /* without LSFG the player's LSFG switches stay as they are, for a launch with the DLL */
+    /* without LSFG the player's LSFG pick stays as it is, for a launch with the DLL - until they pick another
+     * Generator here: then LSFG's switch is cleared too, so the next launch with the DLL keeps their pick */
+    if (g_lsfg_avail || gen != g_gen_read)
     {
         flag_set("lsfg", gen == GEN_LSFG);
         flag_set("mvfg", gen == GEN_MOTION); /* the old opt-in flag, kept in step for older builds */

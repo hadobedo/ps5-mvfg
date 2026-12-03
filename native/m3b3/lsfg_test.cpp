@@ -1857,7 +1857,7 @@ extern "C" __attribute__((visibility("default"))) int module_start(long argc, co
             snprintf(g_lsfg_why, sizeof(g_lsfg_why), "no Lossless.dll in " LSFG_FOLDER);
         else
         {
-            static uint8_t buf[1 << 16];
+            uint8_t buf[4096]; /* on the stack: the module region has little room left for statics */
             uint64_t h = 0xcbf29ce484222325ull, size = 0;
             ssize_t n;
             while ((n = read(fd, buf, sizeof(buf))) > 0)

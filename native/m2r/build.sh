@@ -22,7 +22,7 @@ export PATH=$LLVM_BIN:$PATH
 export LLVM_CONFIG=$LLVM_BIN/llvm-config
 [ -d "$HOME/rps5/shimlib" ] && export LD_LIBRARY_PATH=$HOME/rps5/shimlib:${LD_LIBRARY_PATH:-}
 sha256_full() { sha256sum "$1" 2>/dev/null || shasum -a 256 "$1"; }
-B=${G6_STAGE:-/tmp}/ps5-m2r; rm -rf "$B"; mkdir -p "$B"
+B="${G6_STAGE:-/tmp}/ps5-m2r"; rm -rf "$B"; mkdir -p "$B"
 
 "$LLVM_BIN/clang" --target=x86_64-unknown-none-elf -O2 -fPIC -ffreestanding -fno-builtin -fno-stack-protector \
   -fno-jump-tables -mno-red-zone -mgeneral-regs-only -fno-asynchronous-unwind-tables -fno-unwind-tables \

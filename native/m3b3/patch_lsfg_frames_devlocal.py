@@ -10,7 +10,7 @@ Why: the hung dispatch is the mipmaps pass (run 220429), and the frame image it 
 Run AFTER patch_lsfg_host.py, on the /tmp work copy. setup.sh runs it when
 G6_FRAMES_DEVICE_LOCAL=1."""
 import os as _os_stage
-STAGE = _os_stage.environ.get("G6_STAGE", "/tmp")  # where setup.sh stages the build inputs
+STAGE = (_os_stage.environ.get("G6_STAGE") or "/tmp")  # where setup.sh stages the build inputs
 import sys
 
 path = STAGE + "/lsfg-src/lsfg_chain.cpp"

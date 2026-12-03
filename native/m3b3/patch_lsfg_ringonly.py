@@ -4,14 +4,14 @@
 The motion-vector generator (mvfg.inc) only needs what surrounds LSFG's chain: the ring of three frame images the
 worker copies the game's frames into, and the output images the present thread shows. Backend::CreateImagesOnly()
 makes exactly those (the same formats, usage and host-visible memory the chain and Create() give them) and no shaders,
-no chain, so no Lossless.dll is needed. FrameImage / FrameMapped / FrameView use that ring when there is no chain;
-Record() already returns false without a chain.
+no chain, so no Lossless.dll is needed. FrameImage / FrameMapped / FrameView / FrameMappedAt use that ring when there is no chain;
+Record() without a chain makes nothing but moves the ring on, as Advance() does.
 Run on the staged copy after patch_lsfg_mvfg.py (setup.sh). Anchors must match exactly once.
 """
 import os
 import sys
 
-STAGE = os.environ.get("G6_STAGE", "/tmp")
+STAGE = (os.environ.get("G6_STAGE") or "/tmp")
 TAG = "ps5-mvfg ringonly"
 S = STAGE + "/lsfg-src/"
 
@@ -97,4 +97,12 @@ patch("lsfg_backend.cpp", [
      "\treturn m_chain ? m_chain->Input(m_count).Mapped() : (Ring(m_count) ? Ring(m_count)->Mapped() : nullptr);\n"),
     ("\treturn m_chain ? m_chain->Input(count).View() : VK_NULL_HANDLE;\n",
      "\treturn m_chain ? m_chain->Input(count).View() : (Ring(count) ? Ring(count)->View() : VK_NULL_HANDLE);\n"),
+    # FrameMappedAt (patch_lsfg_mvfg.py): post_rcas_ring_slot and lsfg_hdr find the ring images by their mapping
+    ("\treturn m_chain ? m_chain->Input(count).Mapped() : nullptr;\n",
+     "\treturn m_chain ? m_chain->Input(count).Mapped() : (Ring(count) ? Ring(count)->Mapped() : nullptr);\n"),
+    # Record() without a chain: no frames made, but the ring moves on as with Advance(), so the next frame is copied
+    # into the next ring image (as with LSFG)
+    ("bool Backend::Record(VkCommandBuffer cmd, u32 gens, u32 target)\n{\n\tif (!m_chain)\n\t\treturn false;\n",
+     "bool Backend::Record(VkCommandBuffer cmd, u32 gens, u32 target)\n{\n\tif (!m_chain)\n\t{\n"
+     "\t\tif (Ring(m_count))\n\t\t\tAdvance();\n\t\treturn false;\n\t}\n"),
 ])

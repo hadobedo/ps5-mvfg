@@ -13,7 +13,7 @@ Switching back to LSFG calls Reset() (its history images are stale by then).
 Run on the /tmp work copy after patch_lsfg_multigen.py (setup.sh, G6_MVFG=1). Anchors must match exactly once.
 """
 import os as _os_stage
-STAGE = _os_stage.environ.get("G6_STAGE", "/tmp")  # where setup.sh stages the build inputs
+STAGE = (_os_stage.environ.get("G6_STAGE") or "/tmp")  # where setup.sh stages the build inputs
 import sys
 
 TAG = "the game MVFG"

@@ -96,11 +96,16 @@ int one_verify_game(int pid, uintptr_t base) {
 #define DLL_PATH "/data/ps5-lsfg/Lossless.dll"
 #define DLL_SIZE 7521280ull
 #define DLL_FNV 0xf472bfac9b8e3813ull /* Lossless Scaling 3.2.2.0's Lossless.dll */
-static int tester_dll_ok(void) {
+/* optional (LSFG_OPTIONAL builds): the check only informs - frame generation runs without LSFG, so the messages say
+ * so instead of "Nothing done". */
+static int tester_dll_ok(int optional) {
+    const char *const then = optional ? "LSFG is unavailable this run; MOTION and FSR3 work without it."
+                                      : "Nothing done.";
     const int fd = open(DLL_PATH, O_RDONLY);
     if (fd < 0) {
-        out("No Lossless.dll in /data/ps5-lsfg. Copy your own (Lossless Scaling 3.2.2.0, from its Steam folder) there "
-            "over FTP, then send this again. Nothing done.\n");
+        out("No Lossless.dll in /data/ps5-lsfg. For LSFG, copy your own (Lossless Scaling 3.2.2.0, from its Steam folder) "
+            "there over FTP%s. %s\n",
+            optional ? " (before the next launch)" : ", then send this again", then);
         return 0;
     }
     static uint8_t buf[1 << 16];
@@ -114,8 +119,8 @@ static int tester_dll_ok(void) {
     close(fd);
     if (size != DLL_SIZE || h != DLL_FNV) {
         out("This Lossless.dll (%lu bytes, id %016lx) is not the version this build was tested with (Lossless Scaling "
-            "3.2.2.0: %lu bytes, id %016lx). Nothing done.\n",
-            (unsigned long)size, (unsigned long)h, (unsigned long)DLL_SIZE, (unsigned long)DLL_FNV);
+            "3.2.2.0: %lu bytes, id %016lx). %s\n",
+            (unsigned long)size, (unsigned long)h, (unsigned long)DLL_SIZE, (unsigned long)DLL_FNV, then);
         return 0;
     }
     out("Lossless.dll: Lossless Scaling 3.2.2.0, OK\n");
