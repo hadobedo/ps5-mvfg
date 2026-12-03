@@ -38,7 +38,8 @@ None of these are ours to redistribute — get them from their own sources and p
    (AMD, MIT) are in the repo (`native/m3b3/vkloader/`), staged by `native/m3b3/setup.sh`.
 4. **Lossless Scaling 3.2.2.0** — your own `Lossless.dll`, for the module's shaders, only for the builds with Lossless
    Scaling embedded (not the tester builds). Put it at the repo root (the module build reads `$LOSSLESS_DLL`, default
-   `<repo>/Lossless.dll`). It is a paid app; it is never committed.
+   `<repo>/Lossless.dll`). It is a paid app; it is never committed. With `G6_LSFG_OPTIONAL=1` a build without it works:
+   nothing is embedded, and LSFG runs only when the player's own copy is in `/data/ps5-lsfg`.
 
 The **LSFG backend sources** are now in the repo (`third_party/lsfg-vk/`, GPL-3.0, third-party); `setup.sh` uses
 them automatically unless you override `LSFG_REF`.
@@ -46,8 +47,12 @@ them automatically unless you override `LSFG_REF`.
 ## Build order
 
 ```bash
+# where the build stages its inputs and outputs (default /tmp; any folder works)
+export G6_STAGE="${G6_STAGE:-/tmp}"
+
 # 0. the SCE link tool (needs clang++ with C++20)
-clang++ -O2 -std=c++20 native/tool/*.cpp -lz -o /tmp/g6mod/ps5-native-tool
+mkdir -p "$G6_STAGE/g6mod"
+clang++ -O2 -std=c++20 native/tool/*.cpp -lz -o "$G6_STAGE/g6mod/ps5-native-tool"
 
 # 1. the in-game module (links driver/prebuilt by default; set VK to use your own driver build;
 #    G6_FSR3=1 is on by default with G6_MVFG=1 — pass G6_FSR3=0 to omit FSR3).

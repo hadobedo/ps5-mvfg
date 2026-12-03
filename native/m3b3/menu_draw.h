@@ -247,7 +247,7 @@ static const char *const MD_GEN_HELP[3] = {
     "AMD FidelityFX FSR 3.1 frame generation: sharp, and\nnative in HDR."};
 /* the Generator row's help when LSFG cannot run (G6_LSFG_OPTIONAL: no valid Lossless.dll, lsfg_test.cpp) */
 static const char *const MD_GEN_NOLSFG_HELP =
-    "LSFG is unavailable: no Lossless Scaling 3.2.2.0\nLossless.dll in /data/ps5-lsfg.";
+    "LSFG is unavailable this run (no Lossless Scaling\n3.2.2.0 Lossless.dll, or it failed: see the log).";
 static const char *const MD_HUD_HELP[4] = {
     "The minimap and HUD from the real frame while they\nare seen, their rectangles kept sharp.",
     "The minimap and HUD boxes always from the real frame.\nBest in HDR, where seeing them is harder.",

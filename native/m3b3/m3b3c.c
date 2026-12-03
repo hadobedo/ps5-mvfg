@@ -50,6 +50,13 @@ extern const unsigned char _binary_vk_bin_end[];
 #ifndef M3B3C_EMBED_DLL
 #define M3B3C_EMBED_DLL 1 /* 0 (native/one tester builds): no Lossless.dll inside; the player's own copy must be in /data/ps5-lsfg */
 #endif
+#ifndef M3B3C_LSFG_OPTIONAL
+#ifdef ONE_LSFG_OPTIONAL
+#define M3B3C_LSFG_OPTIONAL ONE_LSFG_OPTIONAL /* the one payload: build.sh LSFG_OPTIONAL (or the module's own note) */
+#else
+#define M3B3C_LSFG_OPTIONAL 0 /* 1: the module was built with G6_LSFG_OPTIONAL=1 (runs without a Lossless.dll) */
+#endif
+#endif
 #if M3B3C_EMBED_DLL
 extern const unsigned char _binary_lossless_bin_start[];
 extern const unsigned char _binary_lossless_bin_end[];
@@ -357,7 +364,17 @@ int main(void) {
         }
     }
 #else
-    out("using the Lossless.dll already in /data/ps5-lsfg (not embedded in this build)\n");
+    {
+        struct stat st;
+        if (stat("/data/ps5-lsfg/Lossless.dll", &st) == 0 && st.st_size > 0)
+            out("using the Lossless.dll already in /data/ps5-lsfg (%lld bytes; not embedded in this build)\n",
+                (long long)st.st_size);
+        else
+            out(M3B3C_LSFG_OPTIONAL ? "no Lossless.dll in /data/ps5-lsfg (none embedded in this build): LSFG unavailable, "
+                                      "MOTION / FSR3 run\n"
+                                    : "WARNING: no Lossless.dll in /data/ps5-lsfg (none embedded in this build): the module "
+                                      "will fail to load LSFG's shaders\n");
+    }
 #endif
 
     /* ---- parse the ELF header ---- */

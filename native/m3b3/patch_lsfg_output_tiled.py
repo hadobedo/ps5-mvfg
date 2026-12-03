@@ -10,7 +10,7 @@ the module's copy-out is a plain memcpy instead of ps5vk's ~50 ms CPU linear->ti
 Run AFTER patch_lsfg_host.py on the /tmp work copy; setup.sh runs it unless
 G6_OUTPUT_LINEAR=1. The module detects the tiling itself (the output's 2 MiB alignment)."""
 import os as _os_stage
-STAGE = _os_stage.environ.get("G6_STAGE", "/tmp")  # where setup.sh stages the build inputs
+STAGE = (_os_stage.environ.get("G6_STAGE") or "/tmp")  # where setup.sh stages the build inputs
 import sys
 
 path = STAGE + "/lsfg-src/lsfg_backend.cpp"

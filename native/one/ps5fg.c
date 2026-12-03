@@ -653,9 +653,9 @@ int main(void) {
     }
     report_switches();
 #if ONE_TESTER && ONE_LSFG_OPTIONAL
-    (void)tester_dll_ok(); /* only says whether LSFG will be available: the module checks again and decides */
+    (void)tester_dll_ok(1); /* only says whether LSFG will be available: the module checks again and decides */
 #elif ONE_TESTER
-    if (!tester_dll_ok()) {
+    if (!tester_dll_ok(0)) {
         out("ps5-fg: done\n");
         return 1;
     }
