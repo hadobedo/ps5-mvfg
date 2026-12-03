@@ -202,11 +202,29 @@ static int proc_stopped(pid_t pid) {
         return -1;
     return ((struct kinfo_proc *)buf)->ki_stat == 4;
 }
+/* Reads and writes of the game's memory go one 4 KB page at a time (fork, 2026-12-03): on a base PS5 at 13.20 a write
+ * that crossed a page boundary left the launch hook's later bytes in the module loader's place (the blob carried on
+ * past the length asked for, into the next page), so nothing is ever copied across a page boundary in one call. */
+#define PG_CHUNK(addr, left) ((size_t)(0x1000u - ((addr) & 0xfffu)) < (left) ? (size_t)(0x1000u - ((addr) & 0xfffu)) : (left))
 static int rd(pid_t pid, uintptr_t addr, void *dst, size_t n) {
     memset(dst, 0, n);
-    return mdbg_copyout(pid, (intptr_t)addr, dst, n);
+    for (size_t o = 0, c; o < n; o += c) {
+        c = PG_CHUNK(addr + o, n - o);
+        if (mdbg_copyout(pid, (intptr_t)(addr + o), (uint8_t *)dst + o, c) != 0)
+            return -1;
+    }
+    return 0;
 }
+static int wr_page(pid_t pid, uintptr_t addr, const void *src, size_t n);
 static int wr(pid_t pid, uintptr_t addr, const void *src, size_t n) {
+    for (size_t o = 0, c; o < n; o += c) {
+        c = PG_CHUNK(addr + o, n - o);
+        if (wr_page(pid, addr + o, (const uint8_t *)src + o, c) != 0)
+            return -1;
+    }
+    return 0;
+}
+static int wr_page(pid_t pid, uintptr_t addr, const void *src, size_t n) {
     uint8_t tmp[16];
     if (n <= sizeof(tmp)) {
         if (kernel_proc_copyin(pid, src, (intptr_t)addr, n) == 0 && rd(pid, addr, tmp, n) == 0 &&

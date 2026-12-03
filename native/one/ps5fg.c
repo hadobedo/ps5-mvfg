@@ -210,14 +210,25 @@ static int proc_stopped(pid_t pid) {
         return -1; /* gone */
     return ((struct kinfo_proc *)buf)->ki_stat == 4;
 }
+/* one 4 KB page per call (m2inj.c: a page-crossing write spilled on a base PS5 at 13.20) */
+#define PG_CHUNK(addr, left) ((size_t)(0x1000u - ((addr) & 0xfffu)) < (left) ? (size_t)(0x1000u - ((addr) & 0xfffu)) : (left))
 static int rd(pid_t pid, uintptr_t addr, void *dst, size_t n) {
     memset(dst, 0, n);
-    return mdbg_copyout(pid, (intptr_t)addr, dst, n);
+    for (size_t o = 0, c; o < n; o += c) {
+        c = PG_CHUNK(addr + o, n - o);
+        if (mdbg_copyout(pid, (intptr_t)(addr + o), (uint8_t *)dst + o, c) != 0)
+            return -1;
+    }
+    return 0;
 }
 static int wr(pid_t pid, uintptr_t addr, const void *src, size_t n) {
     uint8_t back[64];
     if (n > sizeof(back))
         return -1;
+    if (PG_CHUNK(addr, n) < n) {
+        const size_t c = PG_CHUNK(addr, n);
+        return wr(pid, addr, src, c) == 0 && wr(pid, addr + c, (const uint8_t *)src + c, n - c) == 0 ? 0 : -1;
+    }
     if (kernel_proc_copyin(pid, src, (intptr_t)addr, n) == 0 && rd(pid, addr, back, n) == 0 && memcmp(back, src, n) == 0)
         return 0;
     if (mdbg_copyin(pid, src, (intptr_t)addr, n) == 0 && rd(pid, addr, back, n) == 0 && memcmp(back, src, n) == 0)
