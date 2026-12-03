@@ -42,6 +42,9 @@ static const struct {
     {0x8f6a400u, 506u, "VI-Patch Weather fix"},
     {0x8f6b880u, 79u, "VI-Patch Unlock hidden settings"},
     {0x8f6bfa8u, 80u, "VI-Patch FOV"},
+    {0x8f6ae70u, 312u, "VI-Patch Custom radio icon hook"},       /* radioinject/icon.ld */
+    {0x8f6afe0u, 20u, "VI-Patch Custom radio no-song-line cave"}, /* vipatch.c RI_BLANK */
+    {0x8f6b9a0u, 591u, "VI-Patch Custom radio wave-player cave"}, /* radioinject/ri.c (link.ld) */
 };
 #define CL_NKNOWN (sizeof(CL_KNOWN) / sizeof(CL_KNOWN[0]))
 
