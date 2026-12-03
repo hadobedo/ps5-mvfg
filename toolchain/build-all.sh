@@ -10,6 +10,7 @@ TC="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"; REPO="$TC/.."; M3="$REPO/nat
   export G6_MULTIGEN=1 G6_INLINE=1 G6_MVFG=1
   [ "${LSFG:-0}" = 1 ] || export G6_LSFG_OPTIONAL=1
   bash "$M3/gen_mvfg_spv_h.sh"
+  bash "$M3/gen_copyin_spv_h.sh"
   bash "$M3/setup.sh" > /dev/null
   bash "$M3/build-lsfg.sh" > "$TC/module-build.log" 2>&1 || { tail -20 "$TC/module-build.log"; exit 1; }
   cp "${G6_STAGE:-/tmp}"/g6mod/lsfg/mod-native.elf "$M3/vk.bin"
