@@ -420,7 +420,23 @@ static void ul_poll(void)
     }
     if (!__atomic_load_n(&g_ul_on, __ATOMIC_ACQUIRE))
         return;
-    const uint32_t m = g_ul_removing || g_ul_stuck ? (uint32_t)UL_KEEP : ul_switch_mode();
+    uint32_t m = g_ul_removing || g_ul_stuck ? (uint32_t)UL_KEEP : ul_switch_mode();
+    /* test build (2026-12-03, base PS5): from 4K output straight to a lower render at 1440p output, the distance stays
+     * hazy until the game restarts (some post-chain image is not re-made right in that one step; 720 / 1080 / native
+     * afterwards do not fix it). From 4K to the launch render first, then the lower render, it is clear. So: a 4K mode
+     * goes to the launch render first (one more reset, ~1 s), and the next poll takes the mode picked. */
+    if (!g_ul_removing && !g_ul_stuck && (g_ul_applied & UL_OUT4K) && !(m & UL_OUT4K) && m != UL_KEEP)
+    {
+        static uint32_t said = ~0u;
+        if (said != m)
+        {
+            said = m;
+            flog(UL_LOG, "upscale: leaving 4K output for %s: the launch render first (straight there leaves the "
+                         "distance hazy), then %s\n",
+                 ul_name(m), ul_name(m));
+        }
+        m = UL_KEEP;
+    }
     if (m != g_ul_mode)
     {
         flog(UL_LOG, "upscale: render resolution / output %s -> %s (images made with %s)\n", ul_name(g_ul_mode),
