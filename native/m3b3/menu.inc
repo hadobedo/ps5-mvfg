@@ -521,6 +521,7 @@ static void menu_refresh(void)
     s.out_off = g_ival[IT_UPSCALER] != UPS_TAA || !menu_out_live();
     s.ups_stuck = menu_upscaler_stuck();
     s.lsfg = g_lsfg_avail;
+    s.lsfg_why = g_lsfg_why_code;
     md_build_pages(s);
     g_menu_change++;
 }
