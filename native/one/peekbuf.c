@@ -22,7 +22,6 @@
 
 #define TITLE_ID "PPSA38500"
 #define AUTHID_DEBUGGER UINT64_C(0x4800000000010003)
-#define VA_REG_DATA 0xe7c6000u
 #define BUF_BYTES 33423360ULL
 #define CHUNK (1u << 20)
 
@@ -79,7 +78,12 @@ int main(void) {
     }
     const uintptr_t base = (uintptr_t)kernel_dynlib_mapbase_addr(pid, 0);
     static struct reg_shared rs;
-    if (!base || mdbg_copyout(pid, (intptr_t)(base + VA_REG_DATA), &rs, sizeof(rs)) != 0 || rs.magic != REG_MAGIC) {
+    /* reg_shared: main's place, or beside other code mods (m2r/reg_shared.h) */
+    int found = 0;
+    for (int k = 0; base && k < 2 && !found; k++)
+        found = mdbg_copyout(pid, (intptr_t)(base + (k ? REG_DATA_VA : REG_DATA_VA_MAIN)), &rs, sizeof(rs)) == 0 &&
+                rs.magic == REG_MAGIC;
+    if (!found) {
         printf("peekbuf: no launch hook data in pid %d (the payload must have hooked this launch)\n", (int)pid);
         return 1;
     }
