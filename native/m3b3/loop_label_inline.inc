@@ -17,9 +17,16 @@
  *  - presentation: our 4 registered buffers in rotation; before writing one, wait until VideoOut shows
  *    neither it nor a queued flip of it (the per-buffer guard: its last flip must be older than the one on
  *    screen). 3 flips per frame need that; the paced loop's two fixed pairs only fit 2.
- *  - pause/stop restore the game's own flip rate (the period's vblanks - 1: 1 = 30 at 60 Hz, 2 = 40 at 120 Hz). */
+ *  - pause/stop restore the game's own flip rate (the period's vblanks - 1: 1 = 30 at 60 Hz, 2 = 40 at 120 Hz).
+ *  - base PS5 pacing (2026-12-03): where the game's frame is 4 vblanks (30 fps at 120 Hz) it is 1 generated frame and
+ *    VideoOut's flip rate 1 (g_out_rate), every image held 2 vblanks, instead of 2 generated held 1, 1, 2
+ *    (pacing_math.h; /data/ps5-fg-uneven keeps the old choice). */
 
 #include <sys/stat.h>
+#include "pacing_math.h" /* the pacing arithmetic, shared with the host test (tests/pacing_test.c) */
+#include "me_barrier.h"  /* our blocks' barriers on the ME (tests/me_barrier_test.c) */
+#include "ev_ring.h"     /* the event trace's lines, written by the housekeeping thread (tests/ev_ring_test.c) */
+#include "present_guard.h" /* no torn generated frame flipped (tests/present_guard_test.c) */
 
 #define FLIP_RING 16
 struct label_slot
@@ -36,17 +43,21 @@ static uint64_t g_label_fallbacks = 0;
 static int32_t g_last_real_rc = 0;
 static uint64_t g_arms = 1, g_pauses = 0, g_real_fallback_flips = 0;
 /* diagnostic (final-1160 build 11): a trace of the pacing anomalies behind the dropped frames, with times, in
- * /data/ps5-framegen-logs/ps5-fg-events.txt (at most 4000 lines a session; nothing is written while all is well) */
+ * /data/ps5-framegen-logs/ps5-fg-events.txt (at most 4000 lines a session; nothing is written while all is well).
+ * 2026-12-03 (base PS5): EV() no longer writes /data itself - from the game's flip thread, the present thread and the
+ * worker before its copy flag, where a 100-200 ms /data call turned one late frame into a cascade. The line is
+ * formatted at the event into a ring (ev_ring.h) and the housekeeping thread appends it (ev_flush); a full ring drops
+ * and counts. Only if that thread could not start is it written right there, as before. */
+#define EV_FILE "/data/ps5-framegen-logs/ps5-fg-events.txt"
 static uint64_t g_ev_n = 0, g_late_blocks = 0;
+static struct evr g_evr;
 static uint64_t ev_ms(void) { return g_loop_start_tsc ? TSC_NS(g_loop_start_tsc, tsc()) / 1000000ull : 0; }
+static void ev_push(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 #define EV(...)                                                                                                        \
     do                                                                                                                 \
     {                                                                                                                  \
-        if (g_ev_n < 4000)                                                                                             \
-        {                                                                                                              \
-            g_ev_n++;                                                                                                  \
-            flog("/data/ps5-framegen-logs/ps5-fg-events.txt", __VA_ARGS__);                                                              \
-        }                                                                                                              \
+        if (__atomic_fetch_add(&g_ev_n, 1ull, __ATOMIC_RELAXED) < 4000)                                                \
+            ev_push(__VA_ARGS__);                                                                                      \
     } while (0)
 
 /* ---- display pacing (items 14-15) + the multi-generation settings ---- */
@@ -58,10 +69,94 @@ static uint64_t g_tsc_hz = 1596300119ull;       /* replaced by the kernel's figu
 static uint64_t g_period_ticks = 53210004ull;   /* the base frame period; measure_refresh sets it */
 static uint64_t g_vblank_ticks = 26605002ull;   /* one vblank, measured */
 static volatile uint32_t g_gens = 1;            /* generated frames per real frame: 1 or 2 */
+/* base PS5 pacing (2026-12-03): VideoOut's flip rate while we run - vblanks each shown image is held, minus 1
+ * (pm_out_rate_for). 0 (every vblank) except where the period's vblanks split evenly over more than one per image:
+ * 30 fps at 120 Hz with 1 generated -> 1. Recomputed wherever the period changes. */
+static volatile int32_t g_out_rate = 0;
+static uint32_t g_rate_calls_logged = 0; /* the first rate changes with the hook in go to the events file */
+/* the adaptive base fallback (pacing_math.h, pm_adapt_step): a floor of 4 vblanks under the period while the GPU cannot
+ * hold the period a frame-rate patch asked for at 120 Hz. The hook adds its intervals, the worker judges them every 2 s
+ * (adapt_poll) and the live gens path applies the floor (poll_live_switches). /data/ps5-fg-noadapt turns it off. */
+static volatile uint32_t g_adapt_floor = 0;          /* 0 or PM_ADAPT_FLOOR_VB: vblanks the period is never under */
+static volatile uint64_t g_ad_target_ticks = 0;      /* the period aimed at without the floor (the hook's late mark) */
+static volatile uint64_t g_ad_sum = 0;               /* the hook's intervals since the last window: their sum, */
+static volatile uint32_t g_ad_n = 0, g_ad_late = 0;  /* count and those later than 1.25 x the period */
+static pm_adapt g_adapt = {0, 0, PM_ADAPT_HOLD_NS, PM_ADAPT_NEVER, 0, 0};
+static bool g_adapt_off = false;
+static uint64_t g_adapt_changes = 0;
+/* the chain's GPU time (present thread): from seeing label k+1 (the game's next frame done, the chain starts after it)
+ * to seeing marker k (the chain done), when the present thread waited for both */
+static volatile uint64_t g_chain_ns = 0, g_chain_n = 0, g_chain_max_ns = 0;
+static uint64_t g_label_waits = 0; /* wait_label calls (g_label_wait_ns is their total) */
+/* from the present thread seeing a chain's marker to its first flip submitted (the CPU copy of the first image) */
+static uint64_t g_marker_seen_tsc = 0; /* the present thread's: set when the job's marker was reached */
+static uint64_t g_first_flip_ns = 0, g_first_flips = 0, g_first_flip_max_ns = 0;
 static int32_t g_refresh_rc = -99;              /* sceVideoOutWaitVblank's rc during the measurement */
 static uint64_t g_bp_waits = 0, g_bp_wait_ns = 0;        /* hook back-pressure */
 static uint64_t g_guard_waits = 0, g_guard_timeouts = 0; /* worker per-buffer guard */
 static uint64_t g_flip_retries = 0;
+/* PR #153's drain (s_over_run): with 1 generated frame, VideoOut holding >= 2 of our flips at 2 hooks in a row means a
+ * frame queued behind the screen (after a menu closed: +16.7 ms of input lag for the rest of the session, base PS5
+ * 13.42 HDR: guard_waits 54 % of frames -> 0). The hook then waits until it holds <= 1. /data/ps5-fg-nodrain: off */
+static volatile bool g_drain_off = false;
+static uint64_t g_drain_runs = 0; /* hooks whose back-pressure limit was lowered to 1 */
+/* the output-set forfeit (present_guard.h): jobs <= g_forfeit lost their generated frames - the worker's 30 ms wait for
+ * the present thread ran out and their output set went to the chain two frames later. /data/ps5-fg-noforfeit (live):
+ * the old way (the flag raised after 30 ms, the copy may race the chain) */
+static uint64_t g_forfeit = 0;
+static volatile bool g_forfeit_on = true;
+static uint64_t g_out_timeouts = 0;   /* step 3's 30 ms wait for the present thread ran out */
+static uint64_t g_ring_timeouts = 0;  /* step 2's 500 ms wait (the ring image) ran out */
+static uint64_t g_forfeit_skips = 0;  /* generated images not copied: forfeited before their copy */
+/* a block the hook of k+1 passed by (it was ready too late): its real frame k is shown when frame k+1 is rendered -
+ * where it would have been - not at once (~60 ms hold then a jump). /data/ps5-fg-missnow (live): at once, as before */
+static volatile bool g_miss_slot_on = true;
+static uint64_t g_real_flip_fails = 0; /* real flips VideoOut refused (each a pause; 3 in 10 s an error stop) */
+/* which frame each ring image last took (P7, 2026-12-03): after the backend's Reset() (m_count = 0: a live switch, every
+ * arm, LSFG's HDR views) frame seq's ring image is not frame seq-3's any more - it may be one chain seq-1 still reads or
+ * present seq-1 still shows. Step 2 waits on the frame the image really held when that is later than seq-3 (identical
+ * to before otherwise). /data/ps5-fg-noringtrack (live): always seq-3, as before. */
+struct ring_user
+{
+    const void *img;
+    uint64_t seq;
+};
+static ring_user g_ring_users[4] = {};
+static volatile bool g_ring_track_on = true;
+static uint64_t g_ring_reuse_waits = 0; /* step 2 waited on a later frame than seq-3 */
+static uint64_t ring_user_of(const void *img)
+{
+    for (int i = 0; i < 4; i++)
+        if (g_ring_users[i].img == img)
+            return g_ring_users[i].seq;
+    return 0;
+}
+static void ring_user_set(const void *img, uint64_t seq)
+{
+    int at = 0;
+    for (int i = 0; i < 4; i++)
+    {
+        if (g_ring_users[i].img == img)
+        {
+            at = i;
+            break;
+        }
+        if (g_ring_users[i].seq < g_ring_users[at].seq)
+            at = i; /* else the oldest entry */
+    }
+    g_ring_users[at].img = img;
+    g_ring_users[at].seq = seq;
+}
+static uint64_t g_miss_slot_waits = 0, g_miss_slot_ns = 0, g_miss_slot_timeouts = 0;
+/* our blocks' barriers on the ME (me_rewrite, me_barrier.h); /data/ps5-fg-pfpwait (live): as the driver writes them */
+static volatile bool g_me_wait_on = true;
+static uint64_t g_me_fence = 0; /* the device's gpu_fence: the address every barrier writes and waits on */
+static uint64_t g_me_rewrites = 0, g_me_blocks = 0, g_me_mismatches = 0;
+static uint32_t g_me_last = 0;      /* the last block's rewrites */
+static int32_t g_me_last_disp = -2; /* and its dispatches (-1: the walk failed) */
+/* sceAgcCbNop gave no space (NULL): a miss for that block; only 8 in a row turn inlining off (one used to, for the
+ * session: every frame real-only from then on) */
+static uint64_t g_nop_nulls = 0;
 static int64_t g_pending_max = 0;
 /* the gate */
 static volatile uint64_t g_chain_gate = 0; /* the last seq whose chain is submitted (or that has none) */
@@ -161,6 +256,51 @@ static volatile int g_sw_lock = 0;
 /* the housekeeping thread could not be started: then the switches are read and written right where they are used,
  * as before the cache (more file I/O on the worker, but a switch created over FTP still applies) */
 static volatile bool g_hk_failed = false;
+static void ev_push(const char *fmt, ...)
+{
+    va_list ap;
+    va_start(ap, fmt);
+    if (__atomic_load_n(&g_hk_failed, __ATOMIC_ACQUIRE))
+    {
+        char msg[EVR_LEN];
+        vsnprintf(msg, sizeof(msg), fmt, ap);
+        flog(EV_FILE, "%s", msg); /* no housekeeping thread: written here, as before */
+    }
+    else
+        (void)evr_vpush(&g_evr, fmt, ap);
+    va_end(ap);
+}
+/* the housekeeping thread: the ready lines appended in one open / write / close */
+static void ev_flush(void)
+{
+    char buf[4096];
+    size_t used = 0;
+    int fd = -1;
+    char line[EVR_LEN];
+    int n;
+    while ((n = evr_pop(&g_evr, line, sizeof(line))) >= 0)
+    {
+        if (used + (size_t)n > sizeof(buf))
+        {
+            if (fd < 0)
+                fd = open(EV_FILE, O_WRONLY | O_CREAT | O_APPEND, 0777);
+            if (fd >= 0)
+                (void)!write(fd, buf, used);
+            used = 0;
+        }
+        memcpy(buf + used, line, (size_t)n);
+        used += (size_t)n;
+    }
+    if (used)
+    {
+        if (fd < 0)
+            fd = open(EV_FILE, O_WRONLY | O_CREAT | O_APPEND, 0777);
+        if (fd >= 0)
+            (void)!write(fd, buf, used);
+    }
+    if (fd >= 0)
+        close(fd);
+}
 static int sw_find(const char *path)
 {
     const int n = __atomic_load_n(&g_sw_n, __ATOMIC_ACQUIRE);
@@ -221,6 +361,7 @@ static void sw_set(const char *path, bool on)
     __atomic_store_n(&g_sw[i].want, on ? 1 : 0, __ATOMIC_RELEASE);
 }
 static volatile bool g_hk_counters = false; /* the worker asks for the counters file */
+static const char *volatile g_hk_counters_why = nullptr; /* its reason when not "running" (a pause: a literal) */
 static volatile uint64_t g_hk_rounds = 0, g_hk_max_ns = 0;
 static void write_counters(const char *why);
 static void *hk_thread(void *arg)
@@ -250,8 +391,12 @@ static void *hk_thread(void *arg)
             }
             next = now + NS_TO_TSC(250000000ull);
         }
+        ev_flush(); /* the event trace's lines (EV) */
         if (__atomic_exchange_n(&g_hk_counters, false, __ATOMIC_ACQ_REL))
-            write_counters("running");
+        {
+            const char *why = __atomic_exchange_n(&g_hk_counters_why, (const char *)nullptr, __ATOMIC_ACQ_REL);
+            write_counters(why ? why : "running");
+        }
         const uint64_t d = TSC_NS(now, tsc());
         if (d > g_hk_max_ns)
             g_hk_max_ns = d;
@@ -264,6 +409,7 @@ alignas(0x4000) static uint8_t g_hk_stack[128u * 1024u];
 static bool g_hk_ok = false;
 static void start_hk_thread(void)
 {
+    evr_init(&g_evr); /* (lines pushed before this - none: EV runs only once the loop does) */
     pthread_attr_t attr;
     pthread_t th = {};
     if (pthread_attr_init(&attr) != 0)
@@ -397,11 +543,14 @@ __attribute__((target("avx2,clflushopt"))) static void frame_copy(void *dst, con
 #include "antilag.inc" /* Anti-Lag 2 / Reflex-style pre-input pacer (/data/ps5-fg-antilag) */
 #include "menu.inc" /* the in-game menu: pad hook, the /data switches, blended into every shown frame while open */
 
-/* our buffer b, filled from src, flipped; true when VideoOut took it */
-static bool show(int32_t handle, uint32_t b, const void *src, bool gpu_src, int32_t mode, int64_t arg, int tries,
-                 int32_t *rc_out)
+/* our buffer b, filled from src (2026-12-03: apart from the flip, so a generated image can be checked between them) */
+static void show_copy(uint32_t b, const void *src, bool gpu_src)
 {
     menu_frame_copy((void *)(uintptr_t)g_our_bufs[b], src, (size_t)g_buf_bytes, gpu_src); /* frame_copy (+ the menu) */
+}
+/* our buffer b flipped; true when VideoOut took it */
+static bool show_flip(int32_t handle, uint32_t b, int32_t mode, int64_t arg, int tries, int32_t *rc_out)
+{
     const int32_t rc = flip_retry(handle, (int32_t)(g_our_start + b), mode, arg, tries);
     if (rc_out)
         *rc_out = rc;
@@ -410,6 +559,13 @@ static bool show(int32_t handle, uint32_t b, const void *src, bool gpu_src, int3
     g_buf_last[b] = (int64_t)g_vo_flips;
     g_vo_flips++;
     return true;
+}
+/* our buffer b, filled from src, flipped; true when VideoOut took it */
+static bool show(int32_t handle, uint32_t b, const void *src, bool gpu_src, int32_t mode, int64_t arg, int tries,
+                 int32_t *rc_out)
+{
+    show_copy(b, src, gpu_src);
+    return show_flip(handle, b, mode, arg, tries, rc_out);
 }
 
 /* ---- before arming: how fast is the display? (the game's handle, from m2inj's struct) ---- */
@@ -502,23 +658,17 @@ static void game_fps_read(void)
         g_game_fps = 0, g_game_fps_why = "a frame-rate patch (UNLOCKED / FULL / the PS Patch System's): the game "
                                          "measures its frame time - any rate is its speed";
 }
-/* how many vblanks one game frame needs (0 = no need): a 2 % margin keeps 40 fps at 119.88 Hz three vblanks */
+/* how many vblanks one game frame needs (0 = no need): pacing_math.h */
 static uint64_t game_vblanks(uint64_t vb)
 {
-    if (!g_game_fps || !vb)
-        return 0;
-    const double need = (double)g_tsc_hz / (double)g_game_fps / (double)vb - 0.02;
-    uint64_t k = need > 0.0 ? (uint64_t)need : 0;
-    if ((double)k < need)
-        k++;
-    return k;
+    return pm_game_vblanks(g_tsc_hz, g_game_fps, vb);
 }
 /* the limiter's period for a generated count: (gens + 1) vblanks - each frame on screen for one - and never shorter
  * than the game's frame */
 static uint64_t period_for(uint32_t gens, uint64_t vb)
 {
-    const uint64_t k = game_vblanks(vb);
-    return vb * (k > gens + 1 ? k : (uint64_t)gens + 1);
+    const uint64_t k = game_vblanks(vb), fl = g_adapt_floor; /* the adaptive floor (adapt_poll) when on */
+    return pm_period_for(gens, vb, fl > k ? fl : k);
 }
 /* a screen refreshes at one of a few rates. A measurement taken while the game runs, or right after the
  * output was switched to 120 Hz from the menu, can be far off (a base PS5 at 4.51, 2026-12-02: 131.08 Hz on a 119.88 Hz
@@ -620,16 +770,18 @@ static void measure_refresh(int32_t handle)
     int32_t rc = 0;
     const uint64_t vb = fit_vblank_checked(handle, &rc);
     g_refresh_rc = rc;
+    /* a new refresh: the adaptive floor starts over (adapt_poll judges the new period from scratch) */
+    pm_adapt_init(&g_adapt);
+    g_adapt_floor = 0;
     const double hz = vb ? (double)g_tsc_hz / (double)vb : 0.0;
     game_fps_read();
     uint32_t gens = 1;
+    const bool uneven = sw_on("/data/ps5-fg-uneven"); /* the A/B: the old choice, 1, 1, 2 at 30 fps and 120 Hz */
     if (rc == 0 && hz > 20.0 && hz < 300.0)
     {
-        gens = hz >= 100.0 ? 2u : 1u;
-        /* the game's frame decides it when known: 30 fps at 60 Hz -> 1, 40 at 120 Hz -> 2, 60 at 60 Hz -> 0 */
-        const uint64_t k = game_vblanks(vb);
-        if (k)
-            gens = k - 1 < 2 ? (uint32_t)(k - 1) : 2u;
+        /* the game's frame decides it when known: 30 fps at 60 Hz -> 1, 40 at 120 Hz -> 2, 60 at 60 Hz -> 0, and 30
+         * at 120 Hz -> 1 (an even split of its 4 vblanks: pacing_math.h) */
+        gens = pm_gens_for(hz, game_vblanks(vb), uneven);
         g_vblank_ticks = vb;
     }
     /* the owner can force one generated frame at 120 Hz (e.g. 60 fps base): the file's existence */
@@ -641,6 +793,7 @@ static void measure_refresh(int32_t handle)
     g_period_ticks = period_for(gens, g_vblank_ticks);
     g_gens = gens;
     g_gens_auto = gens;
+    g_out_rate = pm_out_rate_for(gens, g_period_ticks, g_vblank_ticks);
     /* the game's own rate for this period when we stop (interval = vblanks per real frame; VideoOut's rates go to 2) */
     {
         const uint64_t iv = g_vblank_ticks ? g_period_ticks / g_vblank_ticks : 2;
@@ -652,16 +805,26 @@ static void measure_refresh(int32_t handle)
     else
         flog("/data/ps5-framegen-logs/ps5-worker.txt", "game frame rate: free (step %08x) - %s\n", g_game_step, g_game_fps_why);
     if (g_game_fps && game_vblanks(g_vblank_ticks) > (uint64_t)gens + 1)
-        flog("/data/ps5-framegen-logs/ps5-worker.txt",
-             "game frame rate: %u fps does not fill %.2f Hz with %u generated per real frame - the game is kept at %u "
-             "(its right speed) and some frames stay on screen longer; Frame rate -> 40 LOCK gives an even 40 -> 120\n",
-             g_game_fps, hz, gens, g_game_fps);
+    {
+        if (g_out_rate > 0)
+            flog("/data/ps5-framegen-logs/ps5-worker.txt",
+                 "game frame rate: %u fps at %.2f Hz with %u generated per real frame: every image held %d vblanks "
+                 "(VideoOut flip rate %d) - an even cadence%s\n",
+                 g_game_fps, hz, gens, (int)g_out_rate + 1, (int)g_out_rate,
+                 uneven ? " (/data/ps5-fg-uneven ignored: it divides anyway)" : "");
+        else
+            flog("/data/ps5-framegen-logs/ps5-worker.txt",
+                 "game frame rate: %u fps does not fill %.2f Hz with %u generated per real frame - the game is kept at "
+                 "%u (its right speed) and some frames stay on screen longer%s; Frame rate -> 40 LOCK gives an even "
+                 "40 -> 120\n",
+                 g_game_fps, hz, gens, g_game_fps, uneven ? " (/data/ps5-fg-uneven: the old uneven choice, A/B)" : "");
+    }
     flog("/data/ps5-framegen-logs/ps5-worker.txt",
          "refresh: handle %d wait rc 0x%08x vblank %.3f ms (%.2f Hz) -> %u generated per real frame, base %.2f fps, "
-         "limiter %llu ticks, restore flip rate %d\n",
+         "limiter %llu ticks, flip rate %d, restore flip rate %d\n",
          (int)handle, (unsigned)rc, vb ? (double)vb * 1000.0 / (double)g_tsc_hz : 0.0, hz, gens,
          g_period_ticks ? (double)g_tsc_hz / (double)g_period_ticks : 0.0, (unsigned long long)g_period_ticks,
-         (int)g_game_flip_rate);
+         (int)g_out_rate, (int)g_game_flip_rate);
 }
 
 /* ---- the owner's toggle: the directory /data/ps5-fg-off means off (native/tools/fg_toggle.py) ---- */
@@ -685,6 +848,78 @@ static const char *fg_off_reason(void)
     return "toggled off";
 }
 
+/* the adaptive base fallback's window (pacing_math.h): every ~2 s while frame generation runs, from the worker's poll */
+static void adapt_poll(void)
+{
+    static uint64_t last = 0, lw_ns0 = 0, lw_n0 = 0, ch_ns0 = 0, ch_n0 = 0;
+    const uint64_t now = tsc();
+    const bool off = sw_on("/data/ps5-fg-noadapt");
+    if (off != g_adapt_off)
+    {
+        g_adapt_off = off;
+        flog("/data/ps5-framegen-logs/ps5-worker.txt", "live: adaptive base fallback %s\n",
+             off ? "OFF (/data/ps5-fg-noadapt)" : "on");
+    }
+    const uint64_t vb = g_vblank_ticks;
+    const double hz = vb ? (double)g_tsc_hz / (double)vb : 0.0;
+    const uint64_t k = game_vblanks(vb);
+    uint32_t want0 = g_gens_auto; /* what runs without the floor */
+    if (sw_on("/data/ps5-fg-gens0"))
+        want0 = 0;
+    else if (sw_on("/data/ps5-fg-gens1"))
+        want0 = 1;
+    const uint64_t target = pm_period_for(want0, vb, k);
+    g_ad_target_ticks = target;
+    const bool restart = last == 0 || g_stopped || !g_loop_ready;
+    if (!restart && TSC_NS(last, now) < PM_ADAPT_WINDOW_NS)
+        return;
+    const uint32_t n = __atomic_exchange_n(&g_ad_n, 0u, __ATOMIC_ACQ_REL);
+    const uint32_t late = __atomic_exchange_n(&g_ad_late, 0u, __ATOMIC_ACQ_REL);
+    const uint64_t sum = __atomic_exchange_n(&g_ad_sum, 0ull, __ATOMIC_ACQ_REL);
+    const uint64_t lw_ns = g_label_wait_ns, lw_n = g_label_waits;
+    const uint64_t ch_ns = __atomic_load_n(&g_chain_ns, __ATOMIC_ACQUIRE), ch_n = __atomic_load_n(&g_chain_n, __ATOMIC_ACQUIRE);
+    if (restart)
+    {
+        /* paused, stopped or the first poll: no window across it */
+        last = now, lw_ns0 = lw_ns, lw_n0 = lw_n, ch_ns0 = ch_ns, ch_n0 = ch_n;
+        return;
+    }
+    pm_adapt_window w = {};
+    w.span_ns = TSC_NS(last, now);
+    w.n = n;
+    w.late = late;
+    w.mean_ns = n ? TSC_NS(0, sum / n) : 0;
+    const uint64_t dlw = lw_n - lw_n0, dch = ch_n - ch_n0;
+    w.busy_n = (uint32_t)(dlw < dch ? dlw : dch);
+    w.busy_mean_ns = (dlw ? (lw_ns - lw_ns0) / dlw : 0) + (dch ? (ch_ns - ch_ns0) / dch : 0);
+    last = now, lw_ns0 = lw_ns, lw_n0 = lw_n, ch_ns0 = ch_ns, ch_n0 = ch_n;
+    /* only where the game measures its frame time (a frame-rate patch: any rate is its right speed), at ~120 Hz, with
+     * generated frames, and where the game's frame is under 4 vblanks (stock 30 fps already is 4: never acts there).
+     * Not while #168's 30 -> 60 hold runs (g_hold2): its period is 4 vblanks already, and its intervals would read as
+     * late against the 3-vblank target */
+    const bool eligible = !off && !g_hold2 && g_game_step == GT_STEP_PATCHED && hz >= 100.0 && k < PM_ADAPT_FLOOR_VB &&
+                          want0 >= 1;
+    const uint64_t target_ns = TSC_NS(0, target);
+    const int r = pm_adapt_step(&g_adapt, eligible, target_ns, &w);
+    if (r == 0)
+        return;
+    g_adapt_floor = g_adapt.on ? PM_ADAPT_FLOOR_VB : 0u;
+    g_adapt_changes++;
+    if (r > 0)
+        flog("/data/ps5-framegen-logs/ps5-worker.txt",
+             "adaptive: the game's frames come every %.1f ms on average (%u of %u later than 1.25 x) against a %.1f ms "
+             "period - floor of %u vblanks ON (an even %.1f fps base; back after %llu s with label wait + chain under "
+             "%.1f ms)\n",
+             (double)w.mean_ns / 1e6, late, n, (double)target_ns / 1e6, PM_ADAPT_FLOOR_VB,
+             hz / (double)PM_ADAPT_FLOOR_VB, (unsigned long long)(g_adapt.hold_ns / 1000000000ull),
+             (double)target_ns * 0.7 / 1e6);
+    else
+        flog("/data/ps5-framegen-logs/ps5-worker.txt",
+             "adaptive: floor OFF - %s (label wait + chain %.1f ms a frame, the period %.1f ms)\n",
+             eligible ? "the GPU has had room for the period" : "no longer applies (switch, refresh or mode)",
+             (double)w.busy_mean_ns / 1e6, (double)target_ns / 1e6);
+}
+
 /* the live switches, read with the toggle (twice a second): how many generated frames per real one
  * (gens0 = none: the game's own cost alone; gens1 = one), and the gate. A changed count retimes the
  * limiter to (gens + 1) vblanks, never shorter than the game's frame (so OFF keeps the game's own pace, not the
@@ -694,7 +929,6 @@ static void poll_live_switches(void)
 {
     struct stat st;
     menu_poll(); /* the menu's changed values -> the switches read below (they apply at once) */
-    uint32_t want = g_gens_auto;
     {
         const bool od = !sw_on("/data/ps5-fg-off-copy");
         if (od != g_off_direct || !g_off_direct_logged)
@@ -707,10 +941,6 @@ static void poll_live_switches(void)
                  od ? "absent" : "present");
         }
     }
-    if (sw_on("/data/ps5-fg-gens0"))
-        want = 0;
-    else if (sw_on("/data/ps5-fg-gens1"))
-        want = 1;
     /* the frame-rate lock at once, and the game's frame rate read again (a change retimes the limiter) */
     live_step();
     {
@@ -718,12 +948,37 @@ static void poll_live_switches(void)
         game_fps_read();
         if (g_game_fps != fps_was || g_game_step != step_was)
         {
+            /* base PS5 pacing: the automatic count follows the game's frame as measure_refresh chose it - a stock 30
+             * at 120 Hz is 1 generated (an even split of its 4 vblanks), and a live 40 -> 120 (#167's frame step)
+             * must go back to 2, or its 3 vblanks would be shown 1 + 2 */
+            if (g_vblank_ticks)
+            {
+                g_gens_auto = pm_gens_for((double)g_tsc_hz / (double)g_vblank_ticks, game_vblanks(g_vblank_ticks),
+                                          sw_on("/data/ps5-fg-uneven"));
+                if (sw_on("/data/ps5-fg-x2"))
+                    g_gens_auto = 1;
+            }
             g_period_ticks = live_period(g_gens, g_vblank_ticks); /* (review) #168's hold too */
             flog("/data/ps5-framegen-logs/ps5-worker.txt",
                  "live: game frame rate %u -> %u fps (0 = free; step %08x) - %s; limiter %.2f fps base\n", fps_was,
                  g_game_fps, g_game_step, g_game_fps_why, g_period_ticks ? (double)g_tsc_hz / (double)g_period_ticks : 0.0);
         }
     }
+    adapt_poll(); /* the adaptive base fallback: may set or clear g_adapt_floor */
+    uint32_t want = g_gens_auto;
+    const uint32_t floor_vb = g_adapt_floor;
+    if (floor_vb)
+    {
+        /* the floor's period split evenly: 4 vblanks -> 1 generated, flip rate 1 (pacing_math.h) */
+        const uint32_t g = pm_gens_for(g_vblank_ticks ? (double)g_tsc_hz / (double)g_vblank_ticks : 0.0, floor_vb,
+                                       sw_on("/data/ps5-fg-uneven"));
+        if (g < want)
+            want = g;
+    }
+    if (sw_on("/data/ps5-fg-gens0"))
+        want = 0;
+    else if (sw_on("/data/ps5-fg-gens1"))
+        want = 1;
     /* Mode 30 -> 60 on a 120 Hz output, live (g_hold2) */
     /* (review) a 119.88 / 120 Hz output only: at 100 Hz, 4 vblanks are 25 fps and a stock game runs at 83 % speed */
     const double out_hz = g_vblank_ticks ? (double)g_tsc_hz / (double)g_vblank_ticks : 0.0;
@@ -748,18 +1003,26 @@ static void poll_live_switches(void)
              "live: 30 -> 60 at 120 Hz %s (each frame %u vblank%s, limiter %.2f fps base)\n", hold ? "ON" : "off",
              hold ? 2u : 1u, hold ? "s" : "", g_period_ticks ? (double)g_tsc_hz / (double)g_period_ticks : 0.0);
     }
-    if (want != g_gens)
+    static uint32_t applied_floor = 0;
+    if (want != g_gens || floor_vb != applied_floor)
     {
         const uint32_t was = g_gens;
+        applied_floor = floor_vb;
         g_period_ticks = live_period(want, g_vblank_ticks); /* never faster than the game's frame (game_fps_read) */
         g_gens = want;
-        g_gens_changes++;
+        g_out_rate = pm_out_rate_for(want, g_period_ticks, g_vblank_ticks);
+        if (was != want)
+            g_gens_changes++;
         if (was == 0 && g_backend)
             g_backend->Reset();
-        flog("/data/ps5-framegen-logs/ps5-worker.txt", "live: %u -> %u generated per real frame (limiter %llu ticks = %.2f fps base)\n",
-             was, want, (unsigned long long)g_period_ticks,
-             g_period_ticks ? (double)g_tsc_hz / (double)g_period_ticks : 0.0);
+        flog("/data/ps5-framegen-logs/ps5-worker.txt",
+             "live: %u -> %u generated per real frame (limiter %llu ticks = %.2f fps base, flip rate %d)\n", was, want,
+             (unsigned long long)g_period_ticks, g_period_ticks ? (double)g_tsc_hz / (double)g_period_ticks : 0.0,
+             (int)g_out_rate);
     }
+    /* VideoOut's flip rate follows whatever set the period above: #168's hold (4 vblanks, 1 generated -> 1, as its
+     * "g_hold2 ? 1 : 0" did), a game frame-rate change, or the count (pacing_math.h) */
+    g_out_rate = pm_out_rate_for(g_gens, g_period_ticks, g_vblank_ticks);
     /* the driver's two live switches (patch_driver_ps5flags.py): no suspend point per submission step, no
      * in-stream barrier per compute dispatch - A/B levers for the ~10 ms the game loses per frame (item 39) */
     {
@@ -809,6 +1072,65 @@ static void poll_live_switches(void)
         }
     }
     {
+        const bool on = !sw_on("/data/ps5-fg-noringtrack");
+        if (on != g_ring_track_on)
+        {
+            g_ring_track_on = on;
+            flog("/data/ps5-framegen-logs/ps5-worker.txt", "live: ring image reuse after a reset %s\n",
+                 on ? "waited on the frame it held" : "assumed seq-3 (/data/ps5-fg-noringtrack)");
+        }
+    }
+    {
+        const bool on = !sw_on("/data/ps5-fg-missnow");
+        if (on != g_miss_slot_on)
+        {
+            g_miss_slot_on = on;
+            flog("/data/ps5-framegen-logs/ps5-worker.txt", "live: a missed block's real frame shown %s\n",
+                 on ? "at its slot (after the next frame's label, at most one period)" : "at once (/data/ps5-fg-missnow)");
+        }
+    }
+    {
+        const bool on = !sw_on("/data/ps5-fg-noforfeit");
+        if (on != g_forfeit_on)
+        {
+            g_forfeit_on = on;
+            flog("/data/ps5-framegen-logs/ps5-worker.txt", "live: output-set forfeit %s\n",
+                 on ? "on (a job whose output wait ran out loses its generated frames)"
+                    : "OFF (/data/ps5-fg-noforfeit: the old 30 ms wait, the copy may race the next chain)");
+        }
+    }
+    {
+        const bool me = !sw_on("/data/ps5-fg-pfpwait");
+        if (me != g_me_wait_on)
+        {
+            g_me_wait_on = me;
+            flog("/data/ps5-framegen-logs/ps5-worker.txt", "live: our blocks' barriers %s\n",
+                 me ? "on the ME (poll 4)" : "as the driver writes them (PFP, /data/ps5-fg-pfpwait)");
+        }
+    }
+    {
+        const bool off = sw_on("/data/ps5-fg-nodrain");
+        if (off != g_drain_off)
+        {
+            g_drain_off = off;
+            flog("/data/ps5-framegen-logs/ps5-worker.txt", "live: queued-flip drain (1 generated) %s\n",
+                 off ? "OFF (MOTION / LSFG; FSR3 keeps #153's)" : "on");
+        }
+    }
+    {
+        /* the flip-rate hook's A/B (lsfg_test.cpp, setfliprate_hook): forward the game's calls, our rate every frame */
+        const bool off = sw_on("/data/ps5-fg-noratehook");
+        if (off != g_rate_hook_off)
+        {
+            g_rate_hook_off = off;
+            g_rate_applied = -1;
+            if (g_orig_setfliprate)
+                flog("/data/ps5-framegen-logs/ps5-worker.txt", "live: flip rate hook %s\n",
+                     off ? "OFF (the game's calls go through, our rate set every frame)"
+                         : "on (the game's calls held while we run, our rate set on a change)");
+        }
+    }
+    {
         const bool hide = sw_on("/data/ps5-fg-hidegens");
         if (hide != g_hide_gens)
         {
@@ -816,14 +1138,18 @@ static void poll_live_switches(void)
             flog("/data/ps5-framegen-logs/ps5-worker.txt", "live: generated frames %s\n", hide ? "HIDDEN (chains still inline)" : "shown");
         }
     }
+    /* 2026-12-03: the gate is off in this loop whatever the switch says - g_chain_gate only advances in
+     * submit_gate_wait, which this loop never calls (its chains go inline), so with the switch every hook at 2
+     * generated waited 12 ms for nothing, 8 times every 2 s */
     const bool gate = sw_on("/data/ps5-fg-gate");
     if (gate != g_gate_wanted)
     {
         g_gate_wanted = gate;
-        g_gate_on = gate;
+        g_gate_on = false;
         g_gate_run = 0;
         g_gate_off_until = 0;
-        flog("/data/ps5-framegen-logs/ps5-worker.txt", "live: gate %s\n", gate ? "on" : "off");
+        flog("/data/ps5-framegen-logs/ps5-worker.txt", "live: gate %s\n",
+             gate ? "switch set but IGNORED (nothing opens it in the inline loop: each hook would wait 12 ms)" : "off");
     }
 #if G6_MVVIEW
     mvview_poll();
@@ -853,7 +1179,16 @@ static void fg_pause(const char *why)
     g_loop_end_tsc = tsc();
     if (g_handle >= 0)
         g_rate_restore_rc = sceVideoOutSetFlipRate((int32_t)g_handle, g_game_flip_rate);
-    write_counters(why);
+    g_rate_applied = -1; /* the next arm sets our rate again (setfliprate_hook forwards the game's meanwhile) */
+    /* the counters file by the housekeeping thread: fg_pause runs on the game's flip thread too (the hook's "worker
+     * too far behind"), where a /data write is the stall it pauses for */
+    if (g_hk_ok)
+    {
+        __atomic_store_n(&g_hk_counters_why, why, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_hk_counters, true, __ATOMIC_RELEASE);
+    }
+    else
+        write_counters(why);
 }
 
 extern "C" uint32_t ps5vk_debug_compute_barrier(VkDevice device);
@@ -869,12 +1204,26 @@ static void label_counters_append(void)
     antilag_counters_append();
     flog("/data/ps5-framegen-logs/ps5-lsfg-run.txt",
          "pipeline: present thread %s jobs %llu torn_skips %llu ring_waits %llu (%llu ms) queue_max %llu direct %llu "
-         "last_present_us %llu | copies %llu flush_ms %llu stream_ms %llu\n",
+         "last_present_us %llu | copies %llu flush_ms %llu stream_ms %llu | out_timeouts %llu ring_timeouts %llu "
+         "forfeit %s skips %llu | chain_ms avg %.2f max %.2f (n %llu) first_flip_ms avg %.2f max %.2f | missed-block "
+         "slot %s waits %llu (%llu ms, timeouts %llu) | real_flip_fails %llu nop_nulls %llu ring_reuse_waits %llu\n",
          g_present_thread_ok ? "on" : "OFF", (unsigned long long)g_present_jobs, (unsigned long long)g_torn_skips,
          (unsigned long long)g_ring_waits, (unsigned long long)(g_ring_wait_ns / 1000000ull),
          (unsigned long long)g_queue_max, (unsigned long long)g_direct_frames,
          (unsigned long long)(g_present_last_ns / 1000), (unsigned long long)g_copies,
-         (unsigned long long)(g_flush_ns / 1000000ull), (unsigned long long)(g_ntcopy_ns / 1000000ull));
+         (unsigned long long)(g_flush_ns / 1000000ull), (unsigned long long)(g_ntcopy_ns / 1000000ull),
+         (unsigned long long)g_out_timeouts, (unsigned long long)g_ring_timeouts, g_forfeit_on ? "on" : "OFF",
+         (unsigned long long)g_forfeit_skips,
+         g_chain_n ? (double)g_chain_ns / (double)g_chain_n / 1e6 : 0.0, (double)g_chain_max_ns / 1e6,
+         (unsigned long long)g_chain_n, g_first_flips ? (double)g_first_flip_ns / (double)g_first_flips / 1e6 : 0.0,
+         (double)g_first_flip_max_ns / 1e6, g_miss_slot_on ? "on" : "OFF", (unsigned long long)g_miss_slot_waits,
+         (unsigned long long)(g_miss_slot_ns / 1000000ull), (unsigned long long)g_miss_slot_timeouts,
+         (unsigned long long)g_real_flip_fails, (unsigned long long)g_nop_nulls, (unsigned long long)g_ring_reuse_waits);
+    flog("/data/ps5-framegen-logs/ps5-lsfg-run.txt",
+         "barriers: %s rewrites %llu blocks %llu (last block %u of %d dispatches) mismatches %llu\n",
+         !g_me_wait_on ? "PFP (/data/ps5-fg-pfpwait)" : g_me_fence ? "ME poll 4" : "ME (no fence yet)",
+         (unsigned long long)g_me_rewrites, (unsigned long long)g_me_blocks, g_me_last, (int)g_me_last_disp,
+         (unsigned long long)g_me_mismatches);
     flog("/data/ps5-framegen-logs/ps5-lsfg-run.txt",
          "no-gen frames: direct_flips %llu copied %llu switches %llu waited_for_present %llu (direct flip %s)\n",
          (unsigned long long)g_off_gpu_flips, (unsigned long long)g_off_copied, (unsigned long long)g_off_switches,
@@ -882,23 +1231,33 @@ static void label_counters_append(void)
     flog("/data/ps5-framegen-logs/ps5-lsfg-run.txt",
          "multi: gens %u vblank_us %llu period_ticks %llu refresh_rc 0x%08x restore_rate %d | made by gens: 0:%llu 1:%llu "
          "2:%llu | gate %s waits %llu wait_ms %llu timeouts %llu rearms %llu | gens changes %llu | 30->60 at 120 Hz %s "
-         "(changes %llu, flip rate rc 0x%08x)\n"
-         "pacing: tsc_hz %llu pending_now %lld pending_max %lld bp_waits %llu bp_wait_ms %llu guard_waits %llu "
-         "guard_timeouts %llu flip_retries %llu vo_flips %llu\n"
-         "label loop: state %s arms %llu pauses %llu real_fallback_flips %llu | compute_barrier %u published %llu "
-         "worker_done %llu real_flips %llu (last rc %d) real_only %llu label_wait_ms %llu label_timeouts %llu "
-         "fallbacks %llu label_now %u\n",
+         "(changes %llu, flip rate rc 0x%08x)\n",
          (unsigned)g_gens, (unsigned long long)(g_vblank_ticks * 1000000ull / (g_tsc_hz ? g_tsc_hz : 1)),
          (unsigned long long)g_period_ticks, (unsigned)g_refresh_rc, (int)g_game_flip_rate,
          (unsigned long long)g_gen_made[0], (unsigned long long)g_gen_made[1], (unsigned long long)g_gen_made[2],
          g_gens < 2 ? "n/a" : (g_gate_on ? "on" : "off (cooling down)"), (unsigned long long)g_gate_waits,
          (unsigned long long)(g_gate_wait_ns / 1000000ull), (unsigned long long)g_gate_timeouts,
          (unsigned long long)g_gate_rearms, (unsigned long long)g_gens_changes, g_hold2 ? "ON" : "off",
-         (unsigned long long)g_hold2_changes, (unsigned)g_rate_rc,
+         (unsigned long long)g_hold2_changes, (unsigned)g_rate_rc);
+    /* (three lines, three writes: one flog formats at most 1023 bytes) */
+    flog("/data/ps5-framegen-logs/ps5-lsfg-run.txt",
+         "pacing: tsc_hz %llu pending_now %lld pending_max %lld bp_waits %llu bp_wait_ms %llu guard_waits %llu "
+         "guard_timeouts %llu flip_retries %llu vo_flips %llu drain_runs %llu%s | flip_rate %d rate_hook %s game_rate_calls %llu "
+         "held %llu last_wish %d | adaptive %s floor_vb %u changes %llu\n",
          (unsigned long long)g_tsc_hz, (long long)(g_handle >= 0 ? vo_pending((int32_t)g_handle) : -9),
          (long long)g_pending_max, (unsigned long long)g_bp_waits, (unsigned long long)(g_bp_wait_ns / 1000000ull),
          (unsigned long long)g_guard_waits, (unsigned long long)g_guard_timeouts, (unsigned long long)g_flip_retries,
-         (unsigned long long)g_vo_flips, g_fatal ? "STOPPED (error)" : g_stopped ? "off" : "ON",
+         (unsigned long long)g_vo_flips, (unsigned long long)g_drain_runs, g_drain_off ? " (drain OFF but FSR3)" : "",
+         (int)g_out_rate,
+         !g_orig_setfliprate ? "not_installed" : g_rate_hook_off ? "off" : "on",
+         (unsigned long long)g_game_rate_calls, (unsigned long long)g_game_rate_held, (int)g_game_rate_wish,
+         g_adapt_off ? "off" : g_adapt.on ? "FLOOR" : "watching", (unsigned)g_adapt_floor,
+         (unsigned long long)g_adapt_changes);
+    flog("/data/ps5-framegen-logs/ps5-lsfg-run.txt",
+         "label loop: state %s arms %llu pauses %llu real_fallback_flips %llu | compute_barrier %u published %llu "
+         "worker_done %llu real_flips %llu (last rc %d) real_only %llu label_wait_ms %llu label_timeouts %llu "
+         "fallbacks %llu label_now %u\n",
+         g_fatal ? "STOPPED (error)" : g_stopped ? "off" : "ON",
          (unsigned long long)g_arms, (unsigned long long)g_pauses, (unsigned long long)g_real_fallback_flips,
          g_vkdevice ? ps5vk_debug_compute_barrier(g_vkdevice) : 9u, (unsigned long long)g_flip_seq,
          (unsigned long long)g_worker_done, (unsigned long long)g_real_flips, (int)g_last_real_rc,
@@ -922,11 +1281,13 @@ static bool wait_label(uint32_t seq)
             const uint64_t done_t = tsc();
             antilag_on_gpu_done(seq, done_t);
             g_label_wait_ns += TSC_NS(t0, done_t);
+            g_label_waits++;
             return true;
         }
         if (TSC_NS(t0, tsc()) > 500000000ull) /* 0.5 s: something is wrong; flip anyway */
         {
             g_label_wait_ns += TSC_NS(t0, tsc());
+            g_label_waits++;
             g_label_timeouts++;
             return false;
         }
@@ -976,6 +1337,49 @@ static bool submit_gate_wait(VkCommandBuffer cmd, uint64_t seq)
 extern "C" uint32_t ps5vk_ps5_build_inline(VkCommandBuffer cmd, uint32_t *dst, uint32_t max_words,
                                             const void *wait_address, uint32_t wait_value, uint32_t *marker,
                                             uint32_t marker_value); /* patch_driver_ps5inline.py */
+/* base PS5 (2026-12-03): every dispatch's barrier in our blocks waits on the ME with RADV's poll instead of the PFP's
+ * 0x40 (me_barrier.h: the driver's own measurement, ~55 us a PFP barrier on the original PS5, 0.56 us on the ME; MOTION
+ * has ~31 dispatches a block with 1 generated, ~52 with 2). The block is rewritten after ps5vk_ps5_build_inline, before
+ * it is published to the hook. /data/ps5-fg-pfpwait (live) leaves the driver's barriers as they are. */
+extern "C" void ps5vk_debug_gpu_barrier(VkDevice device, uint64_t *fence, uint32_t *last_value, uint32_t *rescues,
+                                        bool *enabled);
+static bool g_me_fence_read = false;
+static uint32_t g_me_logged = 0;
+static void me_rewrite(uint32_t *buf, uint32_t n, uint64_t seq, const char *what)
+{
+    if (!g_me_wait_on || !g_vkdevice)
+        return;
+    if (!g_me_fence_read)
+    {
+        g_me_fence_read = true;
+        ps5vk_debug_gpu_barrier(g_vkdevice, &g_me_fence, nullptr, nullptr, nullptr);
+        flog("/data/ps5-framegen-logs/ps5-worker.txt", "me barriers: the device's fence %#llx%s\n",
+             (unsigned long long)g_me_fence, g_me_fence ? "" : " - none: the barriers stay on the PFP");
+    }
+    if (!g_me_fence)
+        return;
+    /* the count expected: the barriers in the block, before the rewrite (PFP or ME). Not the dispatches: a dispatch
+     * recorded without its barrier (FSR3's batched passes, a paired MOTION pass) has none, and those blocks were
+     * logged as mismatches though every barrier in them was rewritten. */
+    const uint32_t want = mb_count_barriers(buf, n, g_me_fence);
+    const uint32_t hits = mb_me_barriers(buf, n, g_me_fence);
+    const int32_t disp = mb_count_dispatches(buf, n);
+    g_me_rewrites += hits;
+    g_me_blocks++;
+    g_me_last = hits;
+    g_me_last_disp = disp;
+    const bool differs = want != hits;
+    if (differs)
+        g_me_mismatches++;
+    if (g_me_logged == 0 || (differs && g_me_logged < 9))
+    {
+        g_me_logged++;
+        flog("/data/ps5-framegen-logs/ps5-worker.txt",
+             "me barriers: %s block %llu: %u of %u barriers on the ME wait (poll 4), %d dispatches%s\n", what,
+             (unsigned long long)seq, hits, want, (int)disp,
+             !differs ? "" : " - NOT every barrier rewritten (a wait of another shape)");
+    }
+}
 #if G6_MVFG
 /* the early snapshot's block for `frame` (mvfg.inc), built by the worker right after the chain of frame - 2: one
  * dispatch, no wait, its own marker */
@@ -1012,6 +1416,7 @@ static void es_build(uint64_t frame)
         g_es_build_fails++;
         return;
     }
+    me_rewrite(s.buf, n, frame, "snapshot");
     s.frame = frame;
     s.words = n;
     __atomic_store_n(&s.state, ES_READY, __ATOMIC_RELEASE);
@@ -1055,6 +1460,7 @@ static volatile uint32_t *g_chain_marker = nullptr; /* GPU-written: the last cha
 static uint64_t g_inline_calls = 0, g_inline_misses = 0, g_inline_bad = 0, g_build_fails = 0, g_inline_words = 0;
 static uint64_t g_marker_timeouts = 0, g_marker_wait_ns = 0;
 static int64_t g_nop_delta = 0; /* what sceAgcCbNop moved the write pointer by, the first time */
+static uint32_t g_nop_null_run = 0; /* sceAgcCbNop NULLs in a row (g_nop_nulls) */
 
 static void raise_copy_flag(uint64_t seq)
 {
@@ -1095,10 +1501,25 @@ static void inline_chain_into(void *cb, const uint32_t *label, uint64_t prev)
         }
     }
     uint32_t *const p = sceAgcCbNop(cb, s.words);
-    const int64_t delta = p ? (int64_t)(c->up - p) : -1;
+    if (!p)
+    {
+        g_nop_nulls++;
+        g_inline_misses++;
+        __atomic_store_n(&s.state, SLOT_MISSED, __ATOMIC_RELEASE);
+        if (++g_nop_null_run >= 8)
+        {
+            g_inline_on = false;
+            g_inline_bad++;
+        }
+        EV("%llu ms: block %llu: sceAgcCbNop gave no space (%u in a row%s)\n", (unsigned long long)ev_ms(),
+           (unsigned long long)prev, g_nop_null_run, g_nop_null_run >= 8 ? ": inlining OFF" : "");
+        return;
+    }
+    g_nop_null_run = 0;
+    const int64_t delta = (int64_t)(c->up - p);
     if (g_nop_delta == 0)
         g_nop_delta = delta;
-    if (!p || (delta != (int64_t)s.words && delta != (int64_t)s.words + 1))
+    if (delta != (int64_t)s.words && delta != (int64_t)s.words + 1)
     {
         /* not what this code expects of sceAgcCbNop: leave its NOP (harmless) and stop inlining */
         g_inline_on = false;
@@ -1117,13 +1538,15 @@ static void inline_counters_append(void)
 {
     flog("/data/ps5-framegen-logs/ps5-lsfg-run.txt",
          "inline: %s cmd_ring %s (switches %llu) calls %llu misses %llu bad %llu build_fails %llu avg_words %llu "
-         "nop_delta %lld | marker_wait_ms %llu marker_timeouts %llu | copy_flag %llu chain_marker %u\n",
+         "nop_delta %lld | marker_wait_ms %llu marker_timeouts %llu | copy_flag %llu chain_marker %u | events %llu "
+         "(queued %llu dropped %llu)\n",
          g_inline_on ? "on" : "OFF", g_cmd_ring_ok && g_cmd_ring_on ? "on" : "OFF",
          (unsigned long long)g_cmd_ring_switches, (unsigned long long)g_inline_calls, (unsigned long long)g_inline_misses,
          (unsigned long long)g_inline_bad, (unsigned long long)g_build_fails,
          (unsigned long long)(g_inline_calls ? g_inline_words / g_inline_calls : 0), (long long)g_nop_delta,
          (unsigned long long)(g_marker_wait_ns / 1000000ull), (unsigned long long)g_marker_timeouts,
-         (unsigned long long)(g_copy_flag ? *g_copy_flag : 0), g_chain_marker ? (unsigned)*g_chain_marker : 0u);
+         (unsigned long long)(g_copy_flag ? *g_copy_flag : 0), g_chain_marker ? (unsigned)*g_chain_marker : 0u,
+         (unsigned long long)g_ev_n, (unsigned long long)g_evr.pushed, (unsigned long long)g_evr.drops);
 #if G6_MVFG
     flog("/data/ps5-framegen-logs/ps5-lsfg-run.txt",
          "mvfg: %s ready %d switches %llu blocks %llu generating %llu | stale %s blocks %llu (no new motion: menus) "
@@ -1196,6 +1619,19 @@ static void capture_image(const void *image, uint64_t seq, const char *kind, uin
     g_capture_index++;
 }
 
+/* the job's first flip went to VideoOut: the time since its marker was seen (chained jobs only) */
+static void first_flip_done(void)
+{
+    if (!g_marker_seen_tsc)
+        return;
+    const uint64_t d = TSC_NS(g_marker_seen_tsc, tsc());
+    g_marker_seen_tsc = 0;
+    g_first_flip_ns += d;
+    g_first_flips++;
+    if (d > g_first_flip_max_ns)
+        g_first_flip_max_ns = d;
+}
+
 static void present_now(const present_job &j)
 {
     const uint64_t t0 = tsc();
@@ -1207,11 +1643,28 @@ static void present_now(const present_job &j)
         void *out = g_backend->OutputMapped(g, j.target);
         if (!out)
             break;
+        /* the worker gave this job's output set to the chain two frames later (present_guard.h): not copied */
+        if (pg_forfeited(&g_forfeit, j.seq))
+        {
+            g_forfeit_skips++;
+            break;
+        }
         const uint32_t b = take_buffer(h);
+        show_copy(b, out, true);
+        /* forfeited while copying: the copy may hold rows of the next chain's frame - never flipped (b is neither
+         * shown nor queued: take_buffer, so it is simply written again later) */
+        if (pg_torn(&g_forfeit, j.seq))
+        {
+            g_torn_skips++;
+            EV("%llu ms: job %llu: generated image %u dropped - its output set went to the next chain during the copy\n",
+               (unsigned long long)ev_ms(), (unsigned long long)j.seq, g);
+            break;
+        }
         /* a generated frame is worth 2 vblanks of retrying, no more; the output is GPU-written */
         g_submitted++;
-        if (show(h, b, out, true, (int32_t)j.f.mode, (int64_t)j.f.arg, 2, nullptr))
+        if (show_flip(h, b, (int32_t)j.f.mode, (int64_t)j.f.arg, 2, nullptr))
         {
+            first_flip_done();
             g_submit_ok++;
             shown++;
         }
@@ -1233,7 +1686,8 @@ static void present_now(const present_job &j)
     {
         const uint32_t b = take_buffer(h);
         int32_t rc = 0;
-        (void)show(h, b, j.real, j.real_gpu, (int32_t)j.f.mode, (int64_t)j.f.arg, 30, &rc);
+        if (show(h, b, j.real, j.real_gpu, (int32_t)j.f.mode, (int64_t)j.f.arg, 30, &rc))
+            first_flip_done();
         if (capture)
         {
             if (j.gens >= 1 && (int)j.gens + 2 <= g_cap_n && g_cap_have == 1 + (int)j.gens && j.seq == g_cap_seq0 + 1)
@@ -1266,7 +1720,19 @@ static void present_now(const present_job &j)
             if (flip_retry(h, (int32_t)j.f.buf, (int32_t)j.f.mode, (int64_t)j.f.arg, 30) == 0)
                 g_vo_flips++;
             g_real_fallback_flips++;
-            stop_loop("a real flip into our buffers failed");
+            /* 2026-12-03: a pause (re-arms after 100 ms idle, like the toggle), not the end of frame generation for
+             * the session; only the third failure within 10 s is an error stop */
+            static uint64_t fail_tsc[3] = {0, 0, 0};
+            static uint32_t fail_n = 0;
+            const uint64_t now = tsc();
+            fail_tsc[fail_n % 3] = now;
+            fail_n++;
+            g_real_flip_fails++;
+            const uint64_t oldest = fail_tsc[fail_n % 3]; /* the failure 3 back (0: fewer so far) */
+            if (fail_n >= 3 && oldest && TSC_NS(oldest, now) < 10000000000ull)
+                stop_loop("a real flip into our buffers failed (3 times in 10 s)");
+            else
+                fg_pause("a real flip into our buffers failed (re-arms)");
         }
     }
     menu_status(g_real_flips, g_submit_ok);
@@ -1336,6 +1802,7 @@ static void present_frame_job(const frame_job &j)
 {
     uint32_t gens = 0;
     bool chain_ran = false; /* its marker was reached: everything in the block ran */
+    bool passed_by = false; /* the hook of seq+1 has run without taking the block */
     if (j.chained)
     {
         chain_slot &s = g_slots[j.seq % 3];
@@ -1356,6 +1823,7 @@ static void present_frame_job(const frame_job &j)
                 if (__atomic_compare_exchange_n(&s.state, &ready, SLOT_MISSED, false, __ATOMIC_ACQ_REL,
                                                 __ATOMIC_ACQUIRE))
                 {
+                    passed_by = true;
                     g_late_blocks++;
                     EV("%llu ms: block %llu was ready after the hook had passed: shown real-only, no wait\n",
                        (unsigned long long)ev_ms(), (unsigned long long)j.seq);
@@ -1381,11 +1849,28 @@ static void present_frame_job(const frame_job &j)
             /* the chain runs after the game's next frame: wait for its marker (up to 300 ms) */
             const uint64_t m0 = tsc();
             bool reached = false;
+            uint64_t t_lab = 0; /* when label seq+1 was first seen: the chain starts on the GPU right after it */
             while (!(reached = marker_reached(j.seq)))
             {
                 if (TSC_NS(m0, tsc()) > 300000000ull)
                     break;
+                if (!t_lab)
+                {
+                    ps5vk_flush_cpu_cache((const void *)g_label, 4);
+                    if ((int32_t)(*g_label - (uint32_t)(j.seq + 1)) >= 0)
+                        t_lab = tsc();
+                }
                 usleep(100);
+            }
+            if (reached)
+                g_marker_seen_tsc = tsc();
+            if (reached && t_lab)
+            {
+                const uint64_t c = TSC_NS(t_lab, tsc());
+                __atomic_add_fetch(&g_chain_ns, c, __ATOMIC_RELEASE);
+                __atomic_add_fetch(&g_chain_n, 1ull, __ATOMIC_RELEASE);
+                if (c > g_chain_max_ns)
+                    g_chain_max_ns = c;
             }
             g_marker_wait_ns += TSC_NS(m0, tsc());
             if (TSC_NS(m0, tsc()) > 30000000ull)
@@ -1422,6 +1907,33 @@ static void present_frame_job(const frame_job &j)
         if (bad >= 64u)
             g_fg_mv_corrupt_blocks++;
     }
+#endif
+    /* 2026-12-03 (base PS5): a block missed because it was ready after the hook of seq+1 had passed. Shown at once, real
+     * seq-1 got one vblank and real seq ~3-4, then block seq+1 failed its tag and showed real seq+1 twice: a ~60 ms
+     * hold and a jump about every 4 s on a base PS5 (0.87 % of frames). Its normal moment is after frame seq+1 has
+     * rendered (then its chain): wait for that label, at most one period, then show it - one 30 fps frame instead. */
+    if (passed_by && g_miss_slot_on && g_label)
+    {
+        const uint64_t w0 = tsc(), lim = TSC_NS(0, g_period_ticks);
+        bool seen = false;
+        for (;;)
+        {
+            ps5vk_flush_cpu_cache((const void *)g_label, 4);
+            if ((int32_t)(*g_label - (uint32_t)(j.seq + 1)) >= 0)
+            {
+                seen = true;
+                break;
+            }
+            if (TSC_NS(w0, tsc()) > lim)
+                break;
+            usleep(200);
+        }
+        g_miss_slot_waits++;
+        g_miss_slot_ns += TSC_NS(w0, tsc());
+        if (!seen)
+            g_miss_slot_timeouts++;
+    }
+#if G6_MVFG
     const bool use_post = chain_ran && j.post_slot >= 0 && j.post_slot < 3 && g_post_mapped[j.post_slot] != nullptr;
     present_now(present_job{j.f, j.seq, gens, j.target, use_post ? g_post_mapped[j.post_slot] : j.frame, use_post});
 #else
@@ -1578,10 +2090,26 @@ static void worker_frame(const label_slot &f, uint64_t seq, bool first)
     const int32_t h = (int32_t)f.handle;
     if (!g_stopped)
     {
-        /* every vblank on the handle while we run (the hook holds the game at its base rate) */
+        /* every vblank on the handle while we run (the hook holds the game at its base rate) - or every 2nd where the
+         * images are held 2 vblanks (g_out_rate, pacing_math.h). With the game's SetFlipRate hooked (lsfg_test.cpp) the
+         * call is made only when the rate wanted changes and once after every arm / unpause (g_rate_applied -1); without
+         * the hook, on every frame as before (the game may have asked for 30 Hz since) */
         g_handle = (int64_t)h;
-        g_rate_rc = sceVideoOutSetFlipRate(h, g_hold2 ? 1 : 0); /* 2 vblanks a flip while 30 -> 60 is held */
-        g_rate_calls++;
+        const int32_t rate = g_out_rate;
+        if (!rate_hook_active() || rate != g_rate_applied || (int64_t)h != g_rate_applied_handle)
+        {
+            g_rate_rc = sceVideoOutSetFlipRate(h, rate);
+            g_rate_calls++;
+            if (rate_hook_active() && g_rate_calls_logged < 8)
+            {
+                g_rate_calls_logged++;
+                EV("%llu ms: VideoOut flip rate %d (was %d; the game asked %d, %llu calls, %llu held) rc 0x%08x\n",
+                   (unsigned long long)ev_ms(), (int)rate, (int)g_rate_applied, (int)g_game_rate_wish,
+                   (unsigned long long)g_game_rate_calls, (unsigned long long)g_game_rate_held, (unsigned)g_rate_rc);
+            }
+            g_rate_applied = rate;
+            g_rate_applied_handle = (int64_t)h;
+        }
     }
     if (f.gpu_flip)
     {
@@ -1686,6 +2214,7 @@ static void worker_frame(const label_slot &f, uint64_t seq, bool first)
                                                        (uint32_t)seq, (uint32_t *)g_chain_marker, (uint32_t)seq);
             if (n != 0)
             {
+                me_rewrite(s.buf, n, seq, "chain"); /* before the hook can take it (SLOT_READY below) */
                 s.seq = seq;
                 s.words = n;
                 s.gens = has_gens ? gens : 0;
@@ -1704,21 +2233,37 @@ static void worker_frame(const label_slot &f, uint64_t seq, bool first)
 #endif
 
     /* 2. the game rendered it: into the ring - this frame's ring image was frame seq-3's, so chain seq-2 (which
-     *    samples it) must be over and present seq-3 (which shows it) done (normally long since) */
+     *    samples it) must be over and present seq-3 (which shows it) done (normally long since). After a Reset() the
+     *    image may have held a later frame u: then chains u and u+1 (it is their current and previous frame) must be
+     *    over - at most seq-1, this frame's own chain comes later - and present u done. */
     if (f.label)
         (void)wait_label(f.label);
+    uint64_t user = seq - 3;
+    if (g_ring_track_on)
+    {
+        const uint64_t u = ring_user_of(frame);
+        if (u && (int64_t)(u - (seq - 3)) > 0 && (int64_t)(u - seq) < 0)
+        {
+            user = u;
+            g_ring_reuse_waits++;
+        }
+    }
+    const uint64_t need_started = (int64_t)((user + 1) - (seq - 1)) < 0 ? user + 1 : seq - 1;
     const uint64_t w0 = tsc();
     bool waited = false;
     /* 2026-12-01: while the frame capture writes (~300 ms an image on the present thread), the worker must not refill
      * the ring image or let a chain overwrite the output image being saved: torn captures otherwise (a real frame
      * from two frames, seen at 25478). The game stalls for the capture either way; wait for it (up to 4 s). */
     const bool capturing = __atomic_load_n(&g_capture_left, __ATOMIC_ACQUIRE) > 0;
-    while ((int64_t)(__atomic_load_n(&g_present_started, __ATOMIC_ACQUIRE) - (seq - 2)) < 0 ||
-           (int64_t)(__atomic_load_n(&g_present_done, __ATOMIC_ACQUIRE) - (seq - 3)) < 0)
+    while ((int64_t)(__atomic_load_n(&g_present_started, __ATOMIC_ACQUIRE) - need_started) < 0 ||
+           (int64_t)(__atomic_load_n(&g_present_done, __ATOMIC_ACQUIRE) - user) < 0)
     {
         waited = true;
         if (TSC_NS(w0, tsc()) > (capturing ? 4000000000ull : 500000000ull))
+        {
+            g_ring_timeouts++;
             break; /* something is stuck: carry on (counted) */
+        }
         usleep(100);
     }
     const uint64_t w1 = tsc();
@@ -1733,6 +2278,7 @@ static void worker_frame(const label_slot &f, uint64_t seq, bool first)
     }
     const uint64_t t0 = tsc();
     frame_copy(frame, src, (size_t)g_buf_bytes, true);
+    ring_user_set(frame, seq);
     const uint64_t t1 = tsc();
     g_copyin_ns += TSC_NS(t0, t1);
 
@@ -1741,9 +2287,28 @@ static void worker_frame(const label_slot &f, uint64_t seq, bool first)
      *    write over a frame being shown */
     {
         const uint64_t o0 = tsc();
-        while ((int64_t)(__atomic_load_n(&g_present_done, __ATOMIC_ACQUIRE) - (seq - 2)) < 0 &&
-               TSC_NS(o0, tsc()) < (__atomic_load_n(&g_capture_left, __ATOMIC_ACQUIRE) > 0 ? 4000000000ull : 30000000ull))
+        bool out_late = false;
+        while ((int64_t)(__atomic_load_n(&g_present_done, __ATOMIC_ACQUIRE) - (seq - 2)) < 0)
+        {
+            if (TSC_NS(o0, tsc()) >= (__atomic_load_n(&g_capture_left, __ATOMIC_ACQUIRE) > 0 ? 4000000000ull : 30000000ull))
+            {
+                out_late = true;
+                break;
+            }
             usleep(100);
+        }
+        if (out_late)
+        {
+            /* 2026-12-03: job seq-2 loses its generated frames before the GPU may start this chain - published
+             * BEFORE the flag (present_guard.h), so the present thread never flips a torn one */
+            g_out_timeouts++;
+            if (g_forfeit_on)
+                pg_forfeit(&g_forfeit, seq - 2);
+            EV("%llu ms: worker frame %llu: present %llu not done after %llu ms - its generated frames %s\n",
+               (unsigned long long)ev_ms(), (unsigned long long)seq, (unsigned long long)(seq - 2),
+               (unsigned long long)(TSC_NS(o0, tsc()) / 1000000ull),
+               g_forfeit_on ? "forfeited (not flipped)" : "may race the chain (/data/ps5-fg-noforfeit)");
+        }
     }
 #if G6_MVFG
     lsfg_hdr_check(g_flips, seq, target, frame); /* every 600 frames: the generated frame's top bytes vs the real's */
@@ -1792,6 +2357,15 @@ static uint64_t flip_hook(uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64
             g_loop_start_tsc = now;
         {
             static uint64_t prev_entry = 0;
+            /* the adaptive base fallback's measurement: the game's frame intervals (a pause or a load is left out) */
+            const uint64_t tgt = g_ad_target_ticks;
+            if (prev_entry != 0 && tgt && now - prev_entry < 4 * tgt)
+            {
+                __atomic_add_fetch(&g_ad_sum, now - prev_entry, __ATOMIC_RELAXED);
+                __atomic_add_fetch(&g_ad_n, 1u, __ATOMIC_RELAXED);
+                if ((now - prev_entry) * 4 > tgt * 5)
+                    __atomic_add_fetch(&g_ad_late, 1u, __ATOMIC_RELAXED);
+            }
             if (prev_entry != 0 && (now - prev_entry) > g_period_ticks + g_period_ticks * 2 / 5)
                 EV("%llu ms: game gap %llu ms before flip %llu (worker done %llu)\n", (unsigned long long)ev_ms(),
                    (unsigned long long)(TSC_NS(prev_entry, now) / 1000000ull), (unsigned long long)(g_flip_seq + 1),
@@ -1829,21 +2403,26 @@ static uint64_t flip_hook(uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64
 
         /* back-pressure from the display: while VideoOut still holds more than one frame's flips.
          * At 60 Hz 2x (g_gens == 1), if pending stays >= 2 for 2+ consecutive flips (e.g. after menu close),
-         * drain back to <= 1 so take_buffer() stops hitting guard_waits (+16.7 ms latency) on every frame. */
+         * drain back to <= 1 so take_buffer() stops hitting guard_waits (+16.7 ms latency) on every frame.
+         * (PR #153. With 1 generated at 120 Hz and flip rate 1 the flips are 2 vblanks each: the same timing.)
+         * main runs it with FSR3 (#153 as merged); base PS5 pacing adds MOTION / LSFG, with /data/ps5-fg-nodrain */
         {
             static int s_over_run = 0;
             int64_t limit = (int64_t)g_gens + 1;
             const uint64_t w0 = tsc();
             int64_t p = vo_pending((int32_t)b);
 #if G6_FSR3
-            const bool drain = g_fsr3_on; /* #153's drain: with FSR3 only (owner: Arctco's FSR3 work leaves MOTION alone) */
+            const bool drain = g_fsr3_on || !g_drain_off; /* #153's drain with FSR3 as merged; the others unless nodrain */
 #else
-            const bool drain = false;
+            const bool drain = !g_drain_off;
 #endif
             if (drain && g_gens == 1 && p >= 2)
             {
                 if (++s_over_run >= 2)
+                {
                     limit = 1;
+                    g_drain_runs++;
+                }
             }
             else
                 s_over_run = 0;
@@ -2009,12 +2588,13 @@ static void refresh_track(void)
     const uint64_t nv = (cur * 3 + vb) / 4; /* a quarter of the way: steady against one noisy reading */
     g_vblank_ticks = nv;
     g_period_ticks = live_period(g_gens, nv);
+    g_out_rate = pm_out_rate_for(g_gens, g_period_ticks, nv);
     if (logged < 12)
     {
         logged++;
-        flog("/data/ps5-framegen-logs/ps5-worker.txt", "refresh: tracked %.4f ms (%.3f Hz), limiter now %.4f fps\n",
+        flog("/data/ps5-framegen-logs/ps5-worker.txt", "refresh: tracked %.4f ms (%.3f Hz), limiter now %.4f fps, flip rate %d\n",
              (double)vb * 1000.0 / (double)g_tsc_hz, (double)g_tsc_hz / (double)vb,
-             (double)g_tsc_hz / (double)g_period_ticks);
+             (double)g_tsc_hz / (double)g_period_ticks, (int)g_out_rate);
     }
 }
 /* 2026-12-02: a job module_start hands to the frame worker and waits for - for the worker's 8 MiB stack. On 13.00 under
