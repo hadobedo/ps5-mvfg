@@ -101,6 +101,7 @@ static volatile uint32_t g_ul_mode = UL_KEEP;    /* wanted: the worker writes, t
 static volatile uint32_t g_ul_applied = UL_KEEP; /* the mode the current images were made with (latched in a reset) */
 static volatile uint64_t g_ul_s10_calls = 0;       /* slot 10 calls since the hook went in (queries + size setups) */
 static volatile uint64_t g_ul_s10_reset_calls = 0; /* of those, calls while the game's reset runs */
+static uint64_t g_ul_req_s10 = 0; /* g_ul_s10_reset_calls when the last reset was requested */
 static volatile uint64_t g_ul_latches = 0;         /* new modes taken over inside a reset */
 static volatile uint32_t g_ul_s10_last[3] = {};    /* the last call in a reset: mode, +0x90 bits, +0x94 bits */
 static uint64_t g_ul_resets_req = 0, g_ul_req_tsc = 0;
@@ -371,6 +372,7 @@ static bool ul_request_reset(const char *why, bool say)
         return false;
     }
     g_ul_req_tsc = tsc();
+    g_ul_req_s10 = __atomic_load_n(&g_ul_s10_reset_calls, __ATOMIC_ACQUIRE); /* the calls inside it: from here */
     g_ul_req_open = true;
     g_ul_resets_req++;
     *(volatile uint8_t *)(uintptr_t)UL_RESET_PENDING = 1; /* what the game's 0x852f9a0 does */
@@ -536,10 +538,10 @@ static void ul_poll(void)
         __atomic_add_fetch(&g_ul_resets_done, 1u, __ATOMIC_RELEASE); /* mvfg_poll looks for the UI layer again */
         flog(UL_LOG, "upscale: the game's reset ran within %.0f ms of the request; slot-10 calls inside resets %llu -> "
                      "%llu (all calls incl. size queries %llu); images now made with %s (latches %llu)%s\n",
-             (double)TSC_NS(g_ul_req_tsc, tsc()) / 1e6, (unsigned long long)s10_seen, (unsigned long long)s10,
+             (double)TSC_NS(g_ul_req_tsc, tsc()) / 1e6, (unsigned long long)g_ul_req_s10, (unsigned long long)s10,
              (unsigned long long)__atomic_load_n(&g_ul_s10_calls, __ATOMIC_ACQUIRE), ul_name(g_ul_applied),
              (unsigned long long)__atomic_load_n(&g_ul_latches, __ATOMIC_ACQUIRE),
-             s10 == s10_seen ? " - NO slot-10 call inside it: the mode was not taken" : "");
+             s10 == g_ul_req_s10 ? " - NO slot-10 call inside it: the mode was not taken" : "");
     }
     if (s10 != s10_seen)
     {
