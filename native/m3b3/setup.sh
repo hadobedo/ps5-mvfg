@@ -190,6 +190,7 @@ cp "$M3/early.inc" "$STAGE/early.inc"         # the early timing: each block rig
 cp "$M3/mvview.inc" "$STAGE/mvview.inc"       # the motion-vector view (included only with G6_MVVIEW=1)
 cp "$M3/upscale_live.inc" "$STAGE/upscale_live.inc" # the live render resolution (included by mvview.inc)
 cp "$M3/dcbprobe.inc" "$STAGE/dcbprobe.inc"   # one-shot frame command-buffer dump (/data/ps5-fg-dcbdump; inline loop)
+cp "$M3/thunt.inc" "$STAGE/thunt.inc"         # probe 12: the game's memory searched for descriptor words (dcbprobe.inc)
 cp "$M3/mvcalib.inc" "$STAGE/mvcalib.inc"     # its phase-1 calibration capture (included by mvview.inc)
 cp "$M3/uimocap.inc" "$STAGE/uimocap.inc"     # the UI-motion capture (included by mvcalib.inc)
 cp "$M3/mvview_spv.h" "$STAGE/mvview_spv.h"   # its shader (gen_mvview_spv_h.sh from mvview.comp)
