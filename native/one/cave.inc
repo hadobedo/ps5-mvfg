@@ -27,7 +27,7 @@ static uintptr_t g_cl_at = 0; /* what g_cl[k].va counts from: the eboot's base, 
  * The libc.prx bundled with the game ends its code at 0x115bf0, 0x2410 bytes short of its last code page, and no mod
  * uses that. All four pieces are reached through absolute pointers (GOT and vtable slots), so they need not sit near
  * the eboot. Used only when libc.prx is the dumped build (its last 16 code bytes) and the whole tail is still zero;
- * otherwise the eboot padding as before. Test switch /data/ps5-fg-cave-eboot: always the eboot padding. */
+ * otherwise the eboot padding as before. Test switch /data/ps5-fg/switches/cave-eboot: always the eboot padding. */
 #define LT_MOD "libc.prx"
 #define LT_TEXT_END 0x115bf0u
 #define LT_PAGE_END 0x118000u
@@ -66,8 +66,8 @@ static int lt_linked(pid_t pid, uintptr_t base) {
 /* 1 = placed in libc's tail; 0 = not yet (modules still loading: ask again); -1 = not usable here (eboot padding) */
 static int one_cave_libc(pid_t pid, uintptr_t base) {
     struct stat st;
-    if (stat("/data/ps5-fg-cave-eboot", &st) == 0) {
-        out("code area: TEST /data/ps5-fg-cave-eboot - frame generation's code goes in the eboot padding\n");
+    if (stat("/data/ps5-fg/switches/cave-eboot", &st) == 0) {
+        out("code area: TEST /data/ps5-fg/switches/cave-eboot - frame generation's code goes in the eboot padding\n");
         return -1;
     }
     uint32_t h = 0;
@@ -182,7 +182,7 @@ static int one_mod_reserve(struct cl_range *extra, int ne) {
  * GTAVI Unlock FPS installed (their settings files, or VI-Patch's code already in the padding: a game package with its
  * fixes baked in) - our code goes in libc.prx's tail and our data below VI-Patch's state; otherwise everything stays
  * where main puts it (the eboot padding, reg_shared at 0xe7c6000). The 30->60 build always keeps main's: its pinned
- * module reads reg_shared at 0xe7c6000. Test switch /data/ps5-fg-cave-libc: beside other mods even without one. */
+ * module reads reg_shared at 0xe7c6000. Test switch /data/ps5-fg/switches/cave-libc: beside other mods even without one. */
 static int g_lay_pid = -1;
 static int lay_baked_vipatch(pid_t pid, uintptr_t base) {
     static uint8_t area[CL_HI - CL_LO];
@@ -198,7 +198,7 @@ static void one_layout(pid_t pid, uintptr_t base) {
     g_lay_pid = (int)pid;
     struct stat st;
     const int vip = stat(MR_VIPATCH_CFG, &st) == 0 || lay_baked_vipatch(pid, base), unl = stat(MR_UNLOCKER_CFG, &st) == 0;
-    const int test = stat("/data/ps5-fg-cave-libc", &st) == 0;
+    const int test = stat("/data/ps5-fg/switches/cave-libc", &st) == 0;
 #if ONE_60
     g_lay_mods = 0;
     if (vip || unl)
@@ -210,7 +210,7 @@ static void one_layout(pid_t pid, uintptr_t base) {
     g_lay_mods = vip || unl || test;
     if (g_lay_mods)
         out("code area: %s - frame generation keeps clear of other code mods (libc.prx's tail, data below VI-Patch's "
-            "state)\n", test && !vip && !unl ? "TEST /data/ps5-fg-cave-libc" : vip && unl ? "VI-Patch and GTAVI Unlock "
+            "state)\n", test && !vip && !unl ? "TEST /data/ps5-fg/switches/cave-libc" : vip && unl ? "VI-Patch and GTAVI Unlock "
             "FPS installed" : vip ? "VI-Patch installed" : "GTAVI Unlock FPS installed");
 #endif
 }

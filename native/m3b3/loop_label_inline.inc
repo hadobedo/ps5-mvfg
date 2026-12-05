@@ -145,16 +145,16 @@ static bool g_cmd_ring_ok = false;
 static volatile bool g_cmd_ring_on = true;
 static uint64_t g_cmd_ring_switches = 0;
 /* the timing (early.inc): frame k's block right after frame k (early), or after frame k+1 (late). g_early is set from
- * early_possible() each time frame generation is armed; /data/ps5-fg-late, or a generator the early timing does not
+ * early_possible() each time frame generation is armed; /data/ps5-fg/switches/late, or a generator the early timing does not
  * know, picks the late one */
 static volatile bool g_early = false;
 static volatile bool g_early_want = true;
-/* the early timing's present: the real frame copied while our block runs (/data/ps5-fg-noprecopy: after it), and a pair
- * queued behind the screen dropped once (/data/ps5-fg-nodrop: kept) - both live */
+/* the early timing's present: the real frame copied while our block runs (/data/ps5-fg/switches/noprecopy: after it), and a pair
+ * queued behind the screen dropped once (/data/ps5-fg/switches/nodrop: kept) - both live */
 static volatile bool g_lat_precopy_on = true, g_lat_drop_on = true;
 /* each latency change on its own, live (early_poll), for A/B tests: the present thread's own label wait
- * (/data/ps5-fg-nolabelwait), the spinning waits (/data/ps5-fg-nospin), the flip-status reads behind DISP
- * (/data/ps5-fg-nodisp), the free buffer shown longest ago (/data/ps5-fg-rotate: a fixed rotation) */
+ * (/data/ps5-fg/switches/nolabelwait), the spinning waits (/data/ps5-fg/switches/nospin), the flip-status reads behind DISP
+ * (/data/ps5-fg/switches/nodisp), the free buffer shown longest ago (/data/ps5-fg/switches/rotate: a fixed rotation) */
 static volatile bool g_lat_labelwait_on = true, g_lat_spin_on = true, g_lat_disp_on = true, g_buf_rotate = false;
 /* the stats overlay's LAG row: the last second's average, real frame done on the GPU -> its flip into VideoOut (ms,
  * rounded; -1 none yet) - present_now updates it, the menu thread reads it */
@@ -357,7 +357,7 @@ static int32_t flip_retry(int32_t handle, int32_t index, int32_t mode, int64_t a
  * buffer on screen with 2 generated frames - free only once that frame itself was shown, so every such job waited the
  * full 16 vblanks (console, 40 -> 120: the game at 17 fps). A vblank at a time, up to 16 (~133 ms at 120 Hz). */
 static bool g_buf_res[4] = {};
-static uint32_t g_rr = 0; /* the fixed rotation's next buffer (/data/ps5-fg-rotate) */
+static uint32_t g_rr = 0; /* the fixed rotation's next buffer (/data/ps5-fg/switches/rotate) */
 static int free_buffer(int64_t p)
 {
     if (g_buf_rotate)
@@ -443,7 +443,7 @@ static struct
     bool ready;
 } g_cp = {PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, 0, 0, nullptr, nullptr, 0, 0, false};
 static uint64_t g_cp_parallel = 0, g_cp_alone = 0;
-static volatile bool g_cp_on = true; /* /data/ps5-fg-onecopy (live): one core */
+static volatile bool g_cp_on = true; /* /data/ps5-fg/switches/onecopy (live): one core */
 static void cp_part(uint32_t part, size_t *t0, size_t *t1)
 {
     const size_t per = (g_cp.tiles + CP_HELPERS) / (CP_HELPERS + 1u);
@@ -1742,7 +1742,7 @@ static void lat_screen_poll(int32_t handle)
     if (g_ls_logged < 4 || (!ok && g_ls_logged < 8))
     {
         g_ls_logged++;
-        flog("/data/ps5-framegen-logs/ps5-worker.txt",
+        flog("/data/ps5-fg/logs/ps5-worker.txt",
              "latency: flip status shown %llu (waited for %llu) [1] %llu [2] %llu | frame done at %llu, now %llu -> %s\n",
              (unsigned long long)st[0], (unsigned long long)target, (unsigned long long)st[1], (unsigned long long)st[2],
              (unsigned long long)g_ls_ready, (unsigned long long)tsc(), ok ? "counted" : "not counted");

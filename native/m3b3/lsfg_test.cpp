@@ -2059,7 +2059,7 @@ extern "C" __attribute__((visibility("default"))) int module_start(long argc, co
         g_backend = new lsfg::Backend();
         if (!g_backend->CreateImagesOnly(pd, device, allocator, LSFG_W, LSFG_H, LSFG_FORMAT, error))
         {
-            int fde = open("/data/ps5-framegen-logs/ps5-lsfg-err.txt", O_WRONLY | O_CREAT | O_TRUNC, 0777);
+            int fde = open("/data/ps5-fg/logs/ps5-lsfg-err.txt", O_WRONLY | O_CREAT | O_TRUNC, 0777);
             if (fde >= 0)
             {
                 (void)!write(fde, error.c_str(), error.size());
@@ -2068,9 +2068,9 @@ extern "C" __attribute__((visibility("default"))) int module_start(long argc, co
             }
             return 10;
         }
-        flog("/data/ps5-framegen-logs/ps5-worker.txt", "frame images: %s\n", g_backend->Notes().c_str());
+        flog("/data/ps5-fg/logs/ps5-worker.txt", "frame images: %s\n", g_backend->Notes().c_str());
     }
-    flog("/data/ps5-framegen-logs/ps5-worker.txt", "lsfg: %s%s%s\n",
+    flog("/data/ps5-fg/logs/ps5-worker.txt", "lsfg: %s%s%s\n",
          g_lsfg_avail ? "available (Lossless.dll 3.2.2.0): the menu's Generator can pick it"
                       : "UNAVAILABLE, the motion-vector generator only (",
          g_lsfg_avail ? "" : g_lsfg_why, g_lsfg_avail ? "" : ")");
