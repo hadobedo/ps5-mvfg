@@ -8,7 +8,7 @@
 struct pub_view {
     uint64_t magic, seq, calls, cuts, upscaler, in[22];
 };
-_Static_assert(VA_PUB + sizeof(struct pub_view) <= VA_REG_DATA, "the published inputs overlap reg_shared");
+_Static_assert(VA_PUB + sizeof(struct pub_view) <= VA_COUNT_MODS, "the published inputs overlap the stub counter");
 
 static int plausible(uint64_t p) {
     return p >= 0x10000u && (p & 7u) == 0 && p < 0x0000800000000000ull;
