@@ -75,9 +75,29 @@ static void page_samples(const int *v, bool hdr, int out_now, int render_top)
     s.save_help = "Saves these settings as a .txt file in /data/ps5-fg-\npresets/: it joins the Preset row. Share it with others.";
     s.out_now = out_now >= 0 ? out_now : v[IT_OUTPUT];
     s.render_top = render_top;
+    s.pro = getenv("MD_PRO") != nullptr;         /* MD_PRO=1: a PS5 Pro (the Upscaling page's first row) */
+    s.pro_taa = getenv("MD_PRO_TAA") != nullptr; /* MD_PRO_TAA=1: launched in the Pro's TAA mode */
     s.render_off = v[IT_UPSCALER] != UPS_TAA; /* the Render resolution row greyed while the Upscaler is OFF */
     s.out_off = v[IT_UPSCALER] != UPS_TAA; /* the Output row greyed while the Upscaler is OFF */
     s.ups_stuck = false;
+    /* the Upscaling rows' live help (menu.inc menu_ups_helps builds it from the sizes running now): samples */
+    if (v[IT_UPSCALER] == UPS_TAA)
+    {
+        /* "Now:" follows the Render and Output rows' values */
+        static const char *const RENDER[3] = {"2560x1440", "1920x1080", "1280x720"};
+        static char ups[128], ren[128];
+        const char *r = RENDER[v[IT_RENDER] >= 0 && v[IT_RENDER] <= 2 ? v[IT_RENDER] : 1];
+        const char *o = v[IT_OUTPUT] == 1 ? "3840x2160" : "2560x1440";
+        snprintf(ups, sizeof(ups), "The game’s own TAA upscales from the render below.\nNow: %s → %s.", r, o);
+        snprintf(ren, sizeof(ren), "Below the output: more fps, a softer picture.\nNow: %s → %s.", r, o);
+        s.ups_help = ups;
+        s.render_help = ren;
+    }
+    else if (v[IT_UPSCALER] == UPS_OFF)
+    {
+        s.ups_help = "The game’s upscaler as shipped, nothing changed in it.\nNow: 2560x1440, no upscaling.";
+        s.render_help = "Below the output: more fps, a softer picture.\nNow: 2560x1440, no upscaling.";
+    }
     md_build_pages(s);
 }
 

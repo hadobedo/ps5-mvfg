@@ -845,9 +845,12 @@ static void mvfg_check_reg_format(void)
 static bool fsr3_active(void); /* fsr3.inc (included after this file): FSR3 selected and running */
 #endif
 /* phase 2: may the mask pass read the UI layer? (the GPU must never read unmapped memory) */
+/* the game's reset remade its images (upscale_live.inc): the UI layer the masks read is not known again until the chain
+ * scan or the search finds it. No mask pass meanwhile: the old address holds other data, and masks from it are noise. */
+static volatile bool g_fg_uim_relocate = false;
 static bool mvfg_uimask_can(void)
 {
-    return g_fg_uimask_want && g_fg_ui_mapped && g_fg_set_uimask != VK_NULL_HANDLE;
+    return g_fg_uimask_want && g_fg_ui_mapped && !g_fg_uim_relocate && g_fg_set_uimask != VK_NULL_HANDLE;
 }
 
 /* the present thread, after block seq's chain ran: pass 7 half_ 2's counts -> the masks on / off. On after 2 checks in
@@ -1059,6 +1062,28 @@ static void mvfg_after_chain(uint64_t seq, bool ran)
 
 static void mvfg_poll(void)
 {
+    /* a game reset ran (a live output or render resolution change): look for the UI layer again, both ways */
+    {
+        static uint32_t resets_seen = 0;
+        const uint32_t resets = __atomic_load_n(&g_ul_resets_done, __ATOMIC_ACQUIRE);
+        if (resets != resets_seen)
+        {
+            resets_seen = resets;
+            g_fg_uim_relocate = true;
+            g_fg_uimask_on = false;
+            g_fg_uim_distrust = false;
+            g_fg_uim_layer_found = false;
+            g_fg_uim_searches = 0;
+            g_fg_uimask_reset = true;
+            g_fg_uim_newlayer = true;
+            g_uiauto_tries = 0;
+            g_uiauto_flips = 0;
+            __atomic_store_n(&g_uiauto_state, 0, __ATOMIC_RELEASE);
+            g_fg_uim_search_want = true;
+            flog("/data/ps5-framegen-logs/ps5-worker.txt", "uimask: the game reset (its images were remade): no masks "
+                 "until its UI layer is found again\n");
+        }
+    }
     /* the UI layer search (g_fg_uim_search_want): one frame captured; the layer found is checked like any other, once
      * the mapping walk below has found it mapped (the mask pass reads nothing before that) */
     if (g_fg_uim_search_want && dcbp_idle())
@@ -1072,6 +1097,8 @@ static void mvfg_poll(void)
     {
         g_dcbp_ui_ready = 0;
         const uint64_t cur = uim_base(g_mv_ui_words);
+        if (g_dcbp_ui_n != 0)
+            g_fg_uim_relocate = false;
         if (g_dcbp_ui_n == 0)
             flog("/data/ps5-framegen-logs/ps5-worker.txt", "uimask: no UI layer in that frame's draws (no UI drawn then?) - %s\n",
                  g_fg_uim_searches < UIM_SEARCHES ? "another search later" : "no more searches this session");
@@ -1113,6 +1140,8 @@ static void mvfg_poll(void)
                  (unsigned long long)ab, (unsigned long long)g_uiauto_us, g_uiauto_links, g_uiauto_tries,
                  !sig ? " - not the UI layer's whole descriptor, ignored"
                       : ab == cur ? " - the one in use" : " - in use now, the checks decide");
+            if (sig)
+                g_fg_uim_relocate = false;
             if (sig && ab == cur)
                 g_fg_uim_layer_found = true;
             if (sig && ab != cur)
@@ -1711,10 +1740,92 @@ static uint64_t es_write_hook(uint64_t a, uint64_t b, uint64_t c, uint64_t d, ui
     }
     return rc;
 }
+/* 2026-12-03: THE EARLY SNAPSHOT WITH THE GAME'S OWN UPSCALER (on with TAA mode, /data/ps5-fg-patch-ps5-preset-taa,
+ * or by itself with /data/ps5-fg-earlysnap-taa; read once at start).
+ * With the base-PS5 configuration on a Pro and TAA in place of PSSR ("PS5 preset with TAA": the PSSR path flashes
+ * where bright sky shows through foliage, TAA does not) the motion image is reused after the upscaler, as it was
+ * with PSSR: by the flip the generators read junk (PS5 Pro 11.60, fast pans: 11x the real frames' stray pixels in
+ * the generated ones at 1440p, 15-32x at 1080p, 34x at 720p; about 1x with PSSR and its early snapshot). There is
+ * no library call to ride on here, so the block goes into the render thread's command buffer directly, right
+ * after the game's own apply has recorded the upscaler (mv_apply_hook): the thread's context is [fs:0 - 0x28], its
+ * command buffer at +0x12610 (bottom, top, up, down, the out-of-space callback and its argument, words held back at
+ * +0x30) - the same struct and the same steps as the game's PSSR wrapper (eboot+0x43875a0): room for the words, or
+ * the callback, then the words at `up` and `up` moved on; and the context's "state changed outside" byte (+0x12124),
+ * which the game sets itself around PSSR's commands. No room, or anything not readable: no snapshot that frame. */
+/* (where: after the apply. Before it was tried and closed the game at the first frame; the junk seen at 720p came
+ * from a second live size change in one session, not from the place - one change from the launch size is clean) */
+static bool g_es_fb = false;
+static volatile uint64_t g_es_fb_noroom = 0, g_es_fb_unread = 0;
+static void es_fallback_insert(void)
+{
+    if (!g_es_fb || !g_es_on)
+        return;
+    const uint64_t fr = g_es_next_frame;
+    es_slot &s = g_es_slots[fr % ES_RING];
+    int ready = ES_READY;
+    if (fr == 0 || s.frame != fr ||
+        !__atomic_compare_exchange_n(&s.state, &ready, ES_TAKEN, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+    {
+        g_es_misses++;
+        return;
+    }
+    const uint64_t fs = dcbp_fs();
+    if (!dcbp_readable(fs - 0x28, 8))
+    {
+        g_es_misses++;
+        g_es_fb_unread++;
+        return;
+    }
+    const uint64_t ctx = *(const volatile uint64_t *)(uintptr_t)(fs - 0x28);
+    const uint64_t cb = ctx + 0x12610ull;
+    if (!dcbp_readable(cb, 0x38) || !dcbp_readable(ctx + 0x12124ull, 1))
+    {
+        g_es_misses++;
+        return;
+    }
+    volatile uint64_t *const up = (volatile uint64_t *)(uintptr_t)(cb + 0x10);
+    const volatile uint64_t *const down = (const volatile uint64_t *)(uintptr_t)(cb + 0x18);
+    const uint32_t held = *(const volatile uint32_t *)(uintptr_t)(cb + 0x30);
+    const uint64_t need = s.words;
+    uint64_t room = (*down > *up && ((*down - *up) >> 2) > held) ? ((*down - *up) >> 2) - held : 0;
+    if (room < need)
+    {
+        const uint64_t fn = *(const volatile uint64_t *)(uintptr_t)(cb + 0x20);
+        if (mv_plausible(fn) && (uint64_t)held + need <= 0xffffffffull)
+        {
+            typedef uint64_t (*grow_fn)(uint64_t, uint64_t, uint64_t);
+            ((grow_fn)fn)(cb, (uint64_t)held + need, *(const volatile uint64_t *)(uintptr_t)(cb + 0x28));
+            room = (*down > *up && ((*down - *up) >> 2) > held) ? ((*down - *up) >> 2) - held : 0;
+        }
+    }
+    if (room < need || !dcbp_readable(*up, need * 4u))
+    {
+        g_es_misses++;
+        g_es_fb_noroom++;
+        return;
+    }
+    memcpy((void *)(uintptr_t)*up, s.buf, (size_t)need * sizeof(uint32_t));
+    *up = *up + need * 4u;
+    *(volatile uint8_t *)(uintptr_t)(ctx + 0x12124ull) = 1;
+    g_es_hits++;
+    g_es_last_hit = s.frame;
+}
 /* the worker thread, once: both GOT slots must already point into a system library (PSSR has run) */
 static void es_install(void)
 {
     const char *const L = "/data/ps5-framegen-logs/ps5-worker.txt";
+    {
+        const uint64_t act = *(volatile uint64_t *)(uintptr_t)MV_ACTIVE_ADDR;
+        const bool fb = mv_plausible(act) && *(volatile uint64_t *)(uintptr_t)act == MV_VT_FALLBACK;
+        if (fb && (sw_on("/data/ps5-fg-earlysnap-taa") || sw_on("/data/ps5-fg-patch-ps5-preset-taa")))
+        {
+            g_es_fb = true;
+            g_es_hooked = true;
+            flog(L, "early snapshot: with the game's own upscaler (TAA mode or /data/ps5-fg-earlysnap-taa): the block goes into the render "
+                    "thread's command buffer after the upscaler's apply\n");
+            return;
+        }
+    }
     const uint64_t a = *(volatile uint64_t *)(uintptr_t)ES_GOT_SIZE, b = *(volatile uint64_t *)(uintptr_t)ES_GOT_WRITE;
     const uint64_t active = *(volatile uint64_t *)(uintptr_t)MV_ACTIVE_ADDR;
     const bool pssr = mv_plausible(active) && *(volatile uint64_t *)(uintptr_t)active == MV_VT_PSSR;

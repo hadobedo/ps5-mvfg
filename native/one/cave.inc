@@ -244,7 +244,7 @@ static int one_cave_compute(pid_t pid, uintptr_t base) {
     int ne = nk;
     {
         static uint32_t va[CL_MAX_EXTRA], len[CL_MAX_EXTRA];
-        const int nx = up_written_ranges(va, len, CL_MAX_EXTRA - ne);
+        const int nx = up_written_ranges(va, len, CL_MAX_EXTRA - ne, CL_LO, CL_HI);
         for (int i = 0; i < nx; i++)
             extra[ne].va = va[i], extra[ne].len = len[i], ne++;
     }
@@ -273,7 +273,33 @@ static int one_cave_compute(pid_t pid, uintptr_t base) {
         for (int k = 0; k < nk; k++)
             out("  %#x..%#x = %s\n", extra[k].va, extra[k].va + extra[k].len, who[k]);
     }
-    const int bad = cl_place(area, pad, extra, ne, g_cl, 4);
+    /* what the PS Patch System may still write into the padding: it writes the entries switched on in its own settings
+     * after this, so they are not in the area yet (user_patches.inc, up_psp_padding_ranges). Last in extra[], so that
+     * when they leave no room the pieces are placed as before without them. */
+    int np = 0;
+    {
+        static uint32_t va[CL_MAX_EXTRA], len[CL_MAX_EXTRA];
+        np = up_psp_padding_ranges(va, len, CL_MAX_EXTRA - ne, CL_LO, CL_HI);
+        for (int i = 0; i < np; i++)
+            extra[ne + i].va = va[i], extra[ne + i].len = len[i];
+    }
+    if (ne + np >= CL_MAX_EXTRA)
+        out("code area: the list of ranges to keep clear is full (%d) - any more are not "
+            "(only bytes already there count)\n",
+            CL_MAX_EXTRA);
+    int bad = cl_place(area, pad, extra, ne + np, g_cl, 4);
+    int psp_clear = np > 0;
+    if (bad >= 0 && bad != 3 && np) { /* piece 3 is optional: left out below, the PS Patch System's lines kept clear */
+        bad = cl_place(area, pad, extra, ne, g_cl, 4);
+        psp_clear = 0;
+        if (bad < 0 || bad == 3)
+            out("code area: no room around the %d code line(s) of the PS Patch System's file in the padding - placed "
+                "without keeping clear of them (an entry of it switched on there can crash the game)\n", np);
+    }
+    if ((bad < 0 || bad == 3) && psp_clear)
+        for (int i = 0; i < np; i++)
+            out("code area: kept clear for the PS Patch System's file: %#x..%#x\n", extra[ne + i].va,
+                extra[ne + i].va + extra[ne + i].len);
     if (bad == 3) {
         /* optional: it only logs the game's big allocation, and on a PS5 Pro at 13.00 places the module region early;
          * without it the module region is taken late (the SetFlip hook), as on every base PS5 */
@@ -340,11 +366,17 @@ static uintptr_t one_cave_eboot_loader(pid_t pid, uintptr_t base) {
     int ne = cl_known_present(area, pad, extra, (int)CL_NKNOWN, who);
     {
         static uint32_t va[CL_MAX_EXTRA], len[CL_MAX_EXTRA];
-        const int nx = up_written_ranges(va, len, CL_MAX_EXTRA - ne);
+        const int nx = up_written_ranges(va, len, CL_MAX_EXTRA - ne, CL_LO, CL_HI);
         for (int i = 0; i < nx; i++)
             extra[ne].va = va[i], extra[ne].len = len[i], ne++;
     }
     ne = one_mod_reserve(extra, ne);
+    { /* the PS Patch System's padding lines too (one_cave_compute) */
+        static uint32_t va[CL_MAX_EXTRA], len[CL_MAX_EXTRA];
+        const int np = up_psp_padding_ranges(va, len, CL_MAX_EXTRA - ne, CL_LO, CL_HI);
+        for (int i = 0; i < np; i++)
+            extra[ne].va = va[i], extra[ne].len = len[i], ne++;
+    }
     struct cl_piece p = {"the module loader (m3b3c)", 0x8f6b000u, one_threadblob_len(), 0};
     if (cl_place(area, pad, extra, ne, &p, 1) >= 0 || !p.va) {
         out("code area: no room for the module loader (%u bytes) in the eboot padding either\n", p.len);

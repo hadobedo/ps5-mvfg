@@ -96,9 +96,13 @@ static int test_stat(const char *p, struct stat *st) {
     return stat(p, st);
 }
 #define stat(p, st) test_stat(p, st)
-static int up_written_ranges(uint32_t *va, uint32_t *len, int cap) {
-    (void)va, (void)len, (void)cap;
+static int up_written_ranges(uint32_t *va, uint32_t *len, int cap, uint32_t lo, uint32_t hi) {
+    (void)va, (void)len, (void)cap, (void)lo, (void)hi;
     return 0; /* no XML patches */
+}
+static int up_psp_padding_ranges(uint32_t *va, uint32_t *len, int cap, uint32_t lo, uint32_t hi) {
+    (void)va, (void)len, (void)cap, (void)lo, (void)hi;
+    return 0; /* no PS Patch System file */
 }
 
 /* ---- what ps5fg.c gives cave.inc ---- */

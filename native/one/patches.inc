@@ -1,8 +1,10 @@
 /* patches.inc (included by ps5fg.c) - the game patches of patches/PPSA38500.xml, applied by this payload at launch, so
  * the PS Patch System is not needed for them. Each one is switched on by /data/ps5-fg-patch-<id> (the in-game menu's
  * "Game patches" page writes them; they apply at the next launch):
- *   fps-unlock | fps-40 | fps-full (one of the three), noblur, pssr-off, fpscounter, weather, gpumem (base PS5); closefix is
- *   on unless /data/ps5-fg-patch-closefix-off (v0.7: no menu row).
+ *   fps-unlock | fps-40 | fps-full (one of the three), noblur, pssr-off, fpscounter, weather | weather-story (one of
+ *   the two: the story fix wins), gpumem (base PS5),
+ *   fov-110 | fov-120 | fov-130 | fov-140 (one of the four: the menu's Field of view); closefix is on unless
+ *   /data/ps5-fg-patch-closefix-off (v0.7: no menu row).
  * Then the players' own XML patches (user_patches.inc), in the same stop.
  * m2inj calls one_patch_game (M2INJ_PATCH) once for a new game process, before anything else - before the game check,
  * which then sees "PSSR off" as the 13.00 backport has it (as native/patch/pssroff.elf does).
@@ -58,9 +60,17 @@ static const uint8_t GP_PSSR_OFF[3] = {0x31, 0xc0, 0xc3};                       
  * frame generation runs at that size (the render size is read live, #157). /data/ps5-fg-nopssr turns PSSR off as
  * before: the game's own upscaler at its own size, as v0.8; /data/ps5-fg-patch-pssr-35-off and -ps5-preset-off leave
  * one out. A base PS5, or a copy without PSSR, runs as v0.8. */
+/* (2026-12-03: TAA mode on a Pro - /data/ps5-fg-patch-ps5-preset-taa. PSSR on a Pro flashes where bright sky shows
+ * through foliage; the game's own TAA does not. The one switch turns PSSR off, as /data/ps5-fg-nopssr does, and
+ * applies the built-in "PS5 preset on PS5 Pro with TAA" in place of the PSSR preset; the module takes the motion
+ * snapshot right after the game's upscaler while it is on (m3b3/mvfg.inc, es_install).) */
+static int gp_taa_mode(void) {
+    struct stat st;
+    return stat("/data/ps5-fg-patch-ps5-preset-taa", &st) == 0;
+}
 static int gp_keep_pssr(void) {
     struct stat st;
-    return stat("/data/ps5-fg-nopssr", &st) != 0;
+    return stat("/data/ps5-fg-nopssr", &st) != 0 && !gp_taa_mode();
 }
 /* read-only, before anything is written: can PSSR be live at this launch? (say: log the finding) */
 enum { GP_PSSR_UNREADABLE = -2, GP_PSSR_NO = -1, GP_PSSR_LIVE = 0, GP_PSSR_RESTORE = 1 };
@@ -122,6 +132,8 @@ static int gp_on(const char *id) {
 static int gp_is_fps(const char *id) {
     return strncmp(id, "fps-", 4) == 0 && strcmp(id, "fpscounter") != 0;
 }
+/* the Field of view presets: the same code and hooks, each with its own value word - one at a time */
+static int gp_is_fov(const char *id) { return strncmp(id, "fov-", 4) == 0; }
 
 /* the players' presets for the in-game menu (m3b3/menu.inc): the module cannot list a folder, so the .txt files of
  * /data/ps5-fg-presets/ (the first 10 by name) go to /data/ps5-fg-preset-list.txt here, a name a line, at launch */
@@ -279,6 +291,7 @@ static void gp_apply_res_profile(pid_t pid, uintptr_t base, int prof, int keep_p
 }
 
 #include "user_patches.inc" /* the players' own XML patches */
+static void st_at_game_launch(void); /* settings.inc: a settings.txt edited while this payload waited for the launch */
 
 /* 0: the game's code is not readable yet (call again); 1: done (applied, skipped or nothing switched on) */
 int one_patch_game(int pid);
@@ -288,11 +301,12 @@ int one_patch_game(int pid) {
         return 0;
     static int loaded_for; /* the players' files: read once for a game process */
     if (loaded_for != pid) {
+        st_at_game_launch(); /* before any switch is read for this game process */
         up_load();
         gp_list_presets();
         loaded_for = pid;
     }
-    int want[GP_COUNT], n = 0, fps = 0;
+    int want[GP_COUNT], n = 0, fps = 0, fov = 0;
     int64_t dms_mib = 0;
     const int model = gp_model(&dms_mib);
     const int keep = gp_keep_pssr();
@@ -315,6 +329,18 @@ int one_patch_game(int pid) {
             out("game patches: %s also switched on - only one frame-rate patch at a time, skipped\n", id);
             want[i] = 0;
         }
+        if (want[i] && gp_is_fov(id) && fov++) {
+            out("game patches: %s also switched on - only one Field of view at a time, skipped\n", id);
+            want[i] = 0;
+        }
+        /* Dynamic weather (every cycle, no forecast) and the Story Mode Weather Fix (the chapter's season) pull the
+         * weather two ways: one at a time, the story fix when both are on (the menu keeps them apart) */
+        if (want[i] && strcmp(id, "weather") == 0 && gp_on("weather-story")) {
+            if (!said)
+                out("game patches: \"%s\" is switched on with the Story Mode Weather Fix - one weather patch at a "
+                    "time, not applied\n", GP_PATCHES[i].name);
+            want[i] = 0;
+        }
         if (strcmp(id, "gpumem") == 0 && !want[i] && (model == GP_MODEL_BASE || (pssr_live && model == GP_MODEL_PRO))) {
             want[i] = 1;
             if (!said && model == GP_MODEL_BASE)
@@ -325,8 +351,13 @@ int one_patch_game(int pid) {
                     "frame generation's do not both fit otherwise\n", GP_PATCHES[i].name);
         }
         /* this build's two own patches: on by default on a Pro where PSSR is live (see gp_keep_pssr) */
-        if (strcmp(id, "pssr-35") == 0 || strcmp(id, "ps5-preset") == 0) {
-            const int off = gp_on(strcmp(id, "pssr-35") == 0 ? "pssr-35-off" : "ps5-preset-off");
+        /* (2026-12-03: and the two that belong to PSSR at 35 % - its jitter length and its texture bias; they go with
+         * pssr-35: with /data/ps5-fg-patch-pssr-35-off they stay off too, as the game's own size needs neither) */
+        const int with35 = strcmp(id, "pssr-jitter") == 0 || strcmp(id, "pssr-lodbias") == 0;
+        if (strcmp(id, "pssr-35") == 0 || strcmp(id, "ps5-preset") == 0 || with35) {
+            const int off = gp_on(strcmp(id, "pssr-35") == 0 ? "pssr-35-off" : strcmp(id, "ps5-preset") == 0 ? "ps5-preset-off" :
+                                  strcmp(id, "pssr-jitter") == 0 ? "pssr-jitter-off" : "pssr-lodbias-off") ||
+                            (with35 && gp_on("pssr-35-off"));
             if (!pssr_live || model != GP_MODEL_PRO) {
                 if (want[i] && !said)
                     out("game patches: \"%s\" is switched on, but PSSR is not live on this console / copy - not applied\n",
@@ -338,6 +369,26 @@ int one_patch_game(int pid) {
                     out("game patches: \"%s\" on by default in this build (/data/ps5-fg-patch-%s-off turns it off)\n",
                         GP_PATCHES[i].name, id);
             }
+        }
+        /* the L3+R3 effect's image lifetimes (make_xml.py fx_lifetime): on where the render can go below the output -
+         * the Pro's TAA mode, and a base PS5 (no PSSR; GAME TAA's render size is picked live, so at launch it is not
+         * known yet - Tombons' notes; Arctco's base PS5 13.60 at 1080 -> 4K: the 4K artifacts gone). /data/ps5-fg-
+         * patch-fx-lifetime-off leaves it out */
+        if (strcmp(id, "fx-lifetime") == 0 && !want[i] && !pssr_live &&
+            (model == GP_MODEL_BASE || (model == GP_MODEL_PRO && gp_taa_mode())) && !gp_on("fx-lifetime-off"))
+        {
+            want[i] = 1;
+            if (!said)
+                out("game patches: \"%s\" on %s (/data/ps5-fg-patch-fx-lifetime-off turns it off)\n",
+                    GP_PATCHES[i].name, model == GP_MODEL_BASE ? "on a base PS5" : "with TAA mode");
+        }
+        /* the TAA preset: a Pro only, and only with PSSR off (its switch turns PSSR off; on a copy where PSSR could
+         * not be switched off it must not go on - its first 22 places are the PSSR preset's) */
+        if (strcmp(id, "ps5-preset-taa") == 0 && want[i] && (pssr_live || model != GP_MODEL_PRO)) {
+            if (!said)
+                out("game patches: \"%s\" is switched on, but %s - not applied\n", GP_PATCHES[i].name,
+                    model != GP_MODEL_PRO ? "this is not a PS5 Pro" : "PSSR is still live");
+            want[i] = 0;
         }
         /* the close game fix: on unless /data/ps5-fg-patch-closefix-off (no menu row since v0.7 - it only fixes
          * the hang / CE-108255-1 when the game is closed from the PS menu after loading a save) */
@@ -369,7 +420,8 @@ int one_patch_game(int pid) {
     /* 120 Hz FORCED (the menu) with no frame-rate patch: as shipped the game moves its world on by a fixed step per
      * frame, timed for 30 fps, and frame generation's 40 -> 120 would run it a third too fast (Peynirli's report,
      * reproduced on the owner's Pro 2026-12-01). "40 LOCK" goes on by itself then - unless a frame-rate patch of the
-     * player's own XML is switched on (every one writes the game's frame step at GP_STEP_SITE). The module keeps the
+     * player's own XML is switched on (every one writes the game's frame step at GP_STEP_SITE; since V0.9 TEST 7 such
+     * entries run only with /data/ps5-fg-allow-res-patches, user_patches.inc up_res_entry). The module keeps the
      * game at the rate it is timed for either way (loop_label_inline.inc, game_fps_read). */
     if (!fps && gp_on("120hz") && !up_wants_site(GP_STEP_SITE, 4))
         for (int i = 0; i < GP_COUNT; i++)
@@ -398,7 +450,8 @@ int one_patch_game(int pid) {
         up_write_list();
         return 1;
     }
-    uint8_t cur[64];
+    uint8_t cur[512]; /* a line of a game patch at a time (the Field of view's code: 302 bytes) */
+    _Static_assert(GP_LINE_MAX <= sizeof(cur), "a game patch line is longer than the compare buffer");
     if (rd((pid_t)pid, base + GP_PSSR_STUB, cur, 16) != 0) /* readable yet? (the code; the patches' sites are in it) */
         return 0;
     if (res_prof && rd((pid_t)pid, base + GP_TAA2U_RES_RVA, cur, sizeof(GP_TAA2U_ORIG)) != 0)
@@ -430,17 +483,37 @@ int one_patch_game(int pid) {
         else if (orig + already != p->nlines)
             what = "SKIPPED: the game's bytes differ (another build or another patch)";
         else {
-            uint32_t ok = 0;
-            for (uint32_t l = 0; l < p->nlines; l++) {
+            /* each line not in place yet, in pieces of at most 64 bytes (up_write: wr() refuses more - the Field of
+             * view's 302-byte code line failed whole while its 8-byte hooks went in, and the game jumped into empty
+             * padding). If one fails, every line written is put back, newest first (the failed one too: some of its
+             * pieces may be in), so no hook is left pointing at code that is not there. */
+            static uint32_t wrote[GP_NLINES_MAX];
+            static char why[96];
+            uint32_t nw = 0, failed = 0;
+            for (uint32_t l = 0; l < p->nlines && !failed; l++) {
                 const struct gp_line *ln = &p->lines[l];
-                ok += memcmp(ln->orig, ln->patch, ln->len) == 0 ||
-                      wr((pid_t)pid, base + ln->addr - GP_BASE, ln->patch, ln->len) == 0;
+                const uintptr_t at = base + ln->addr - GP_BASE;
+                if (rd((pid_t)pid, at, cur, ln->len) == 0 && memcmp(cur, ln->patch, ln->len) == 0)
+                    continue; /* already these bytes */
+                wrote[nw++] = l;
+                if (up_write((pid_t)pid, at, ln->patch, ln->len) != 0)
+                    failed = l + 1;
             }
-            what = ok == p->nlines ? "applied" : "FAILED to write (partly applied)";
-            if (ok == p->nlines) {
+            if (!failed) {
+                what = "applied";
                 applied++;
                 if (strlen(done) + strlen(p->id) + 3 < sizeof(done))
                     snprintf(done + strlen(done), sizeof(done) - strlen(done), "%s%s", done[0] ? ", " : "", p->id);
+            } else {
+                int back_ok = 1;
+                for (uint32_t k = nw; k-- > 0;) {
+                    const struct gp_line *ln = &p->lines[wrote[k]];
+                    back_ok &= up_write((pid_t)pid, base + ln->addr - GP_BASE, ln->orig, ln->len) == 0;
+                }
+                snprintf(why, sizeof(why), back_ok ? "FAILED to write line %u - put back as it was"
+                                                   : "FAILED to write line %u, and putting it back FAILED - close the game",
+                         failed);
+                what = why;
             }
         }
         out("game patches: %s (%u sites): %s\n", p->name, p->nlines, what);

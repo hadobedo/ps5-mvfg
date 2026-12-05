@@ -12,6 +12,9 @@
  *      = in the world. Then the slot is put back (mvview checks it holds the original) - the stub stays, unused;
  *   5. m3b3c_main (part_m3b3c.c = m3b3c.c unchanged): load the module into the same pid.
  * Progress: stdout/klog ("ps5-fg:") and /data/ps5-framegen-logs/ps5-fg-loader.txt.
+ * Before step 1, at every start: /data/ps5-fg/settings.txt is brought in step with the /data/ps5-fg-* switches
+ * (settings.inc: a person's edit of it is applied, then it is written again) and /data/ps5-fg/report.zip is written
+ * (report.inc: the logs and the settings in one file to send with a problem report).
  */
 #include <sys/stat.h>
 #include <errno.h>
@@ -28,6 +31,8 @@
 #include <pthread.h>
 #include <sys/sysctl.h>
 #include <sys/user.h>
+#include <sys/socket.h>
+#include <netinet/in.h>
 
 #include <ps5/kernel.h>
 #include <ps5/klog.h>
@@ -35,6 +40,7 @@
 
 #include "reg_shared.h"
 #include "alloc_shared.h"
+#include "proc_write.h"
 
 int m2inj_main(void);
 extern int m2inj_wait_launch_s; /* m2inj.c: seconds to wait for the launch, < 0 = no limit */
@@ -170,9 +176,44 @@ static void notify(const char *msg) {
     snprintf(req.message, sizeof(req.message), "%s", msg);
     (void)sceKernelSendNotificationRequest(0, &req, sizeof(req), 0);
 }
+/* LOADING, ON SCREEN (2026-12-03). Frame generation only starts once the game is in its world and the module has
+ * loaded (20-60 s after that), and nothing told the player: many reports of "not working" were a player who had not
+ * waited. One notification says it is loading - nothing of ours can draw in the game before the module is in; from
+ * then on the module's own banner says STARTING / ON and shows live changes (m3b3/menu.inc, menu_note). A failure
+ * to start is said in words too. /data/ps5-fg-quiet: neither (the refusals above are still shown). */
+static void step(const char *msg) {
+    struct stat st;
+    if (stat("/data/ps5-fg-quiet", &st) == 0)
+        return;
+    notify(msg);
+}
 static void sleep_ms(long ms) {
     struct timespec ts = {ms / 1000, (ms % 1000) * 1000000L};
     nanosleep(&ts, NULL);
+}
+/* A DEBUGGER PAYLOAD (2026-12-05). Other tools write into the game through ps5debug (port 744) at the moment the game's
+ * world appears - the same moment this payload loads frame generation. Both at once closed the game at launch on a PS5
+ * Pro 13.00, 2 of 2: the debugger's memory request into the game failed and the module's shader-compile thread went on at
+ * address 0 right after a write() (the same crash a tester sent on 2026-12-04). The other tool sent after FRAME GEN ON
+ * was fine, and so was the same order with frame generation off. So while the debugger's port is taken, frame
+ * generation loads DBG_WAIT_S after the world, when such a tool has finished; /data/ps5-fg-nodbgwait loads it at once.
+ * The port is tested by binding it, not by connecting: the debugger never sees us. */
+#define DBG_PORT 744
+#define DBG_WAIT_S 25
+static int debugger_port_taken(void) {
+    const int s = socket(AF_INET, SOCK_STREAM, 0);
+    if (s < 0)
+        return 0;
+    struct sockaddr_in a;
+    memset(&a, 0, sizeof(a));
+    a.sin_len = sizeof(a);
+    a.sin_family = AF_INET;
+    a.sin_port = htons(DBG_PORT);
+    a.sin_addr.s_addr = htonl(INADDR_ANY);
+    const int r = bind(s, (const struct sockaddr *)&a, sizeof(a));
+    const int e = errno;
+    close(s);
+    return r != 0 && e == EADDRINUSE;
 }
 static void raise_rights(void) {
     static const uint8_t caps[16] = {0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
@@ -233,13 +274,10 @@ static int wr(pid_t pid, uintptr_t addr, const void *src, size_t n) {
     uint8_t back[64];
     if (n > sizeof(back))
         return -1;
-    if (PG_CHUNK(addr, n) < n) {
-        const size_t c = PG_CHUNK(addr, n);
-        return wr(pid, addr, src, c) == 0 && wr(pid, addr + c, (const uint8_t *)src + c, n - c) == 0 ? 0 : -1;
-    }
-    if (kernel_proc_copyin(pid, src, (intptr_t)addr, n) == 0 && rd(pid, addr, back, n) == 0 && memcmp(back, src, n) == 0)
+    if (proc_copyin_paged(kernel_proc_copyin, pid, src, addr, n) == 0 && rd(pid, addr, back, n) == 0 &&
+        memcmp(back, src, n) == 0)
         return 0;
-    if (mdbg_copyin(pid, src, (intptr_t)addr, n) == 0 && rd(pid, addr, back, n) == 0 && memcmp(back, src, n) == 0)
+    if (proc_copyin_paged(mdbg_copyin, pid, src, addr, n) == 0 && rd(pid, addr, back, n) == 0 && memcmp(back, src, n) == 0)
         return 0;
     return -1;
 }
@@ -309,7 +347,14 @@ static int one_cave_compute(pid_t pid, uintptr_t base); /* cave.inc: where our c
 #include "checks.inc"
 #include "patches.inc" /* the game patches of patches/PPSA38500.xml, applied at launch when switched on */
 #include "cave.inc"    /* v0.6: our code's place in the text padding, around other mods already there */
-#include "profiles.inc" /* settings profiles: a named set of switches, applied at the start (on request, or once) */
+#include "profiles.inc" /* settings profiles: a named set of switches, applied at the start (on request, or on a clean console) */
+#if ONE_TESTER
+#include "cleanup.inc" /* v0.9 TEST 4: what earlier test rounds left in /data, removed at the start */
+#endif
+#include "settings.inc" /* /data/ps5-fg/settings.txt: every switch in one file a person can read and edit */
+#define RP_XML_DIR UP_DIR
+#define RP_PSP_XML UP_PSP_XML
+#include "report.inc"   /* /data/ps5-fg/report.zip: the logs and the settings in one file to send */
 #if !ONE_60 && !ONE_CONTROL
 #include "sensors.inc" /* the stats overlay's readings (the auto-launcher's, or ours: stay_for_sensors) */
 #endif
@@ -531,14 +576,18 @@ static void sensors_finish(void) {
 #endif
 /* the live switches in /data that are not the normal settings: diagnostics that change what frame generation does
  * (nohudextra, hidegens, off, testpad, keep-pssr, ...). A forgotten one cost several test rounds (an 11.60 session's HUD
- * rules were off for days), so they are listed at every start. Not listed (v0.5.1): what the in-game menu writes - the
- * players' own settings - and the files the launcher and the payload keep there. */
+ * rules were off for days), so they are listed at every start. Not listed: what the in-game menu writes - the players'
+ * own settings, FG_SETTINGS (profiles.inc; up to TEST 3 a v0.5.1 list here, so colour, sharpening and presets were
+ * listed too) - their presets and XML entries, and the files the launcher and the payload keep there. */
 static int switch_is_normal(const char *sw) {
-    static const char *const SAME[] = {"mvfg", "lsfg", "gens0", "gens1", "huddetect", "hudalways", "nostale", "nocut",
-                                       "nohudmask", "lsfg-hdr", "stats", "nosuspend", "patches", "loader.txt",
-                                       "auto.txt", "auto.pid", "autoarm", "armed.pid", "events.txt", "sensors.txt",
-                                       "m2inj.txt"};
+    static const char *const SAME[] = {"patches",     "presets",      "loader.txt", "loader-prev.txt", "auto.txt",
+                                       "auto.pid",    "autoarm",      "armed.pid",  "events.txt",      "sensors.txt",
+                                       "m2inj.txt",   "pad.txt",      "preset-list.txt", "xml-list.txt", "uimask-ok.txt",
+                                       "profile.txt", "preset-auto", "quiet"};
     static const char *const START[] = {"flow", "patch-", "xml-", "profile-"};
+    for (size_t i = 0; i < sizeof(FG_SETTINGS) / sizeof(FG_SETTINGS[0]); i++)
+        if (!strcmp(sw, FG_SETTINGS[i]))
+            return 1;
     for (size_t i = 0; i < sizeof(SAME) / sizeof(SAME[0]); i++)
         if (!strcmp(sw, SAME[i]))
             return 1;
@@ -546,6 +595,25 @@ static int switch_is_normal(const char *sw) {
         if (!strncmp(sw, START[i], strlen(START[i])))
             return 1;
     return 0;
+}
+/* the report bundle (report.inc), with what is known at the start: the build, the firmware and the console as the
+ * profiles see them. The game is not running yet, so its own version is not known here: the launch hook's "game
+ * check" line says whether the copy is the build this was made for - in the loader log, which is in the bundle (this
+ * launch's lines are in the next start's bundle, as ps5-fg-loader-prev.txt). */
+static void one_report(int model, int64_t dms_mib, uint32_t fw) {
+    char head[900];
+    static char on[2048];
+    snprintf(head, sizeof(head),
+             "build: ps5-fg one payload (" ONE_NAME ")\n"
+             "made for: " TITLE_ID " version " UP_APPVER ", code fingerprint %016lx\n"
+             "firmware: %x.%02x (%#x)\n"
+             "console: %s (direct memory %lld MiB)\n"
+             "game: " TITLE_ID "; the version of your copy is checked when it launches - see the \"game check\" lines of the "
+             "loader log\n",
+             (unsigned long)FP_HASH, (fw >> 24) & 0xff, (fw >> 16) & 0xff, fw,
+             model == GP_MODEL_PRO ? "PS5 Pro" : model == GP_MODEL_BASE ? "base PS5" : "not known", (long long)dms_mib);
+    st_on_line(on, sizeof(on));
+    rp_bundle(head, on);
 }
 static void report_switches(void) {
     DIR *d = opendir("/data");
@@ -578,9 +646,20 @@ int main(void) {
     (void)rename(LOG_PATH, LOG_PREV); /* the last report kept aside, this one starts fresh */
     out("ps5-fg: one payload (" ONE_NAME ") - catch the launch, wait for the game world, load frame generation\n");
     raise_rights();
+#if ONE_TESTER
+    fg_cleanup(); /* first: a debug switch left by an earlier test is neither a setting nor worth reporting */
+#endif
     {
         int64_t mib = 0;
-        fg_profiles(gp_model(&mib), kernel_get_fw_version()); /* before the switches are read and reported */
+        const int model = gp_model(&mib);
+        const uint32_t fw = kernel_get_fw_version();
+        /* settings.txt (settings.inc): a person's edit first - a profile below is applied "by itself" only on a
+         * console with no settings, and an edit is a setting; the file is written after the profile, so it shows
+         * what this launch really runs with */
+        (void)st_apply_edit("at the start");
+        fg_profiles(model, fw); /* before the switches are read and reported */
+        st_write(1);
+        one_report(model, mib, fw); /* report.zip: after the settings file, and after the last loader log was kept aside */
     }
     report_switches();
 #if ONE_TESTER
@@ -673,7 +752,32 @@ int main(void) {
     out("control: the game is %s\nps5-fg: done\n", proc_stopped(pid) >= 0 ? "still running" : "gone");
     return 0;
 #else
+    if (debugger_port_taken()) {
+        struct stat st;
+        if (stat("/data/ps5-fg-nodbgwait", &st) == 0) {
+            out("a debugger payload is running (port %d taken): loading at once (/data/ps5-fg-nodbgwait)\n", DBG_PORT);
+        } else {
+            out("a debugger payload is running (port %d taken, ps5debug): frame generation loads %d s after the world, so "
+                "a tool that writes into the game when the world appears has finished first (/data/ps5-fg-nodbgwait: "
+                "load at once)\n", DBG_PORT, DBG_WAIT_S);
+            step("Frame generation loads in 25 seconds\n(a debugger payload is running). Keep playing.");
+            for (int i = 0; i < DBG_WAIT_S * 40; i++) {
+                sleep_ms(25);
+                poll_alloc_log(pid, base);
+                if (i % 40 == 39 && proc_stopped(pid) < 0) {
+                    out("the game closed while frame generation waited for the debugger's tool\nps5-fg: done\n");
+                    return 1;
+                }
+            }
+            if (find_game() != pid) {
+                out("the game restarted while frame generation waited: close it and send this again\nps5-fg: done\n");
+                return 1;
+            }
+            out("waited %d s for the debugger's tool -> loading frame generation\n", DBG_WAIT_S);
+        }
+    }
     watch_registrations(pid, base, "before the module load");
+    step("Frame generation is loading.\nIt takes up to a minute. Keep playing, do not close the game.");
     const int r = m3b3c_main();
     watch_registrations(pid, base, "during the module load");
     /* the loader's verdict, in words (its own lines above are marked "module:") */
@@ -688,6 +792,8 @@ int main(void) {
         out("The module did not finish starting within 6 minutes: frame generation is not running.\n");
     else if (r != 0)
         out("The module was not started (see the module: lines above): frame generation is not running.\n");
+    if (r != 0 && r != 5)
+        step("Frame generation did not start.\nClose the game and try again; the log in /data/ps5-framegen-logs says why.");
 #if !ONE_60 /* the 30->60 module has no overlay */
     if (r == 0 || r == 5)
         sensors_start(pid);

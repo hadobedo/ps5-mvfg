@@ -15,6 +15,7 @@ runs/
 *.raw
 *.png
 !/docs/social-preview.png
+!/docs/readme/*.png
 # generated during the one-payload builds
 native/one/tester-obj-*/
 native/one/v60/
@@ -69,3 +70,4 @@ __pycache__/
 
 /fsr3_v4_session_handoff.md
 /fsr3_v6_session_handoff.md
+/fsr3_v7_session_handoff.md

@@ -40,6 +40,7 @@
 #include "alloc_shared.h"
 #include "reg_shared.h" /* the reghook's struct: read mod_region (the pre-allocated module region) */
 int64_t sceKernelGetDirectMemorySize(void); /* libkernel: base PS5 or Pro (the flip-hook pool) */
+#include "proc_write.h"
 
 /* the embedded ps5vk module (mod-native.elf) as a raw binary object (ld -r -b binary) */
 extern const unsigned char _binary_vk_bin_start[];
@@ -262,16 +263,11 @@ static int wr(pid_t pid, uintptr_t addr, const void *src, size_t n, const char *
     uint8_t *back = malloc(n ? n : 1);
     if (!back)
         return -1;
-    int ok = 1;
-    for (size_t o = 0, c; ok && o < n; o += c) {
-        c = PG_CHUNK(addr + o, n - o);
-        const uint8_t *s = (const uint8_t *)src + o;
-        ok = (kernel_proc_copyin(pid, s, (intptr_t)(addr + o), c) == 0 && rd(pid, addr + o, back, c) == 0 &&
-              memcmp(back, s, c) == 0);
-        if (!ok)
-            ok = (mdbg_copyin(pid, s, (intptr_t)(addr + o), c) == 0 && rd(pid, addr + o, back, c) == 0 &&
-                  memcmp(back, s, c) == 0);
-    }
+    int ok = (proc_copyin_paged(kernel_proc_copyin, pid, src, addr, n) == 0 && rd(pid, addr, back, n) == 0 &&
+              memcmp(back, src, n) == 0);
+    if (!ok)
+        ok = (proc_copyin_paged(mdbg_copyin, pid, src, addr, n) == 0 && rd(pid, addr, back, n) == 0 &&
+              memcmp(back, src, n) == 0);
     free(back);
     if (what)
         out("  %s: %zu bytes at %#lx %s\n", what, n, (unsigned long)addr, ok ? "written" : "FAILED");
