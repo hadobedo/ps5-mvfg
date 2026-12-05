@@ -68,8 +68,11 @@ extern const unsigned char _binary_lossless_bin_end[];
 #define VA_SF_GOT 0xa3eb6c0u
 #define VA_CAVE 0x8f6b000u
 #define VA_CAVE_END 0x8f6c000u
-#define VA_DATA 0xe7c7000u
-#define VA_REG_DATA 0xe7c6000u /* the reghook's reg_shared (m2r), for the pre-allocated module region */
+/* alloc_shared and the reghook's reg_shared (main's places; the one payload decides per launch: M3B3C_DATA / M3B3C_REG) */
+#ifdef M3B3C_DATA
+uintptr_t M3B3C_DATA(int pid, uintptr_t base);
+uintptr_t M3B3C_REG(int pid, uintptr_t base);
+#endif
 #define VA_EBOOT_END 0xe7c8000u
 #define THREAD_ENTRY_OFF 0x400u
 #define MARKER_PATH "/data/ps5-fg/logs/ps5-lsfg-ok.txt"
@@ -250,12 +253,21 @@ static int proc_stopped(pid_t pid) {
         return -1;
     return ((struct kinfo_proc *)buf)->ki_pid == pid ? (((struct kinfo_proc *)buf)->ki_stat == 4) : -1;
 }
+/* Reads and writes of the game's memory go one 4 KB page at a time (fork, 2026-12-03): on a base PS5 at 13.20 a write
+ * that crossed a page boundary left the launch hook's later bytes in the module loader's place (the blob carried on
+ * past the length asked for, into the next page), so nothing is ever copied across a page boundary in one call. */
+#define PG_CHUNK(addr, left) ((size_t)(0x1000u - ((addr) & 0xfffu)) < (left) ? (size_t)(0x1000u - ((addr) & 0xfffu)) : (left))
 static int rd(pid_t pid, uintptr_t addr, void *dst, size_t n) {
     memset(dst, 0, n);
-    return mdbg_copyout(pid, (intptr_t)addr, dst, n);
+    for (size_t o = 0, c; o < n; o += c) {
+        c = PG_CHUNK(addr + o, n - o);
+        if (mdbg_copyout(pid, (intptr_t)(addr + o), (uint8_t *)dst + o, c) != 0)
+            return -1;
+    }
+    return 0;
 }
 static int wr(pid_t pid, uintptr_t addr, const void *src, size_t n, const char *what) {
-    uint8_t *back = malloc(n);
+    uint8_t *back = malloc(n ? n : 1);
     if (!back)
         return -1;
     int ok = (proc_copyin_paged(kernel_proc_copyin, pid, src, addr, n) == 0 && rd(pid, addr, back, n) == 0 &&
@@ -472,19 +484,39 @@ dyn_done:
 #ifdef M3B3C_CAVE
     /* the one payload (v0.6, cave.inc): the threadblob's place in the text padding, chosen at the launch hook around
      * other mods already there (its usual 0x8f6b000 when free) and checked again here: still all zero */
-    const uintptr_t cave = M3B3C_CAVE((int)pid, base), data = base + VA_DATA;
+    const uintptr_t cave = M3B3C_CAVE((int)pid, base);
     if (!cave) {
         out("ABORT: no free place for the module loader in the game's code area (see the code area lines)\nm3b2c: done\n");
         return 1;
     }
 #else
-    const uintptr_t cave = base + VA_CAVE, data = base + VA_DATA;
+    const uintptr_t cave = base + VA_CAVE;
+#endif
+#ifdef M3B3C_DATA
+    const uintptr_t data = M3B3C_DATA((int)pid, base), reg = M3B3C_REG((int)pid, base); /* this launch's layout */
+#else
+    const uintptr_t data = base + ALLOC_DATA_VA_MAIN, reg = base + REG_DATA_VA_MAIN;
 #endif
     uint64_t cur = 0;
     rd(pid, got, &cur, 8);
     if (cur == cave || !cur || (cur >= base && cur < base + VA_EBOOT_END)) {
         out("ABORT: SetFlip GOT in an unexpected state (%#lx)\nm3b2c: done\n", (unsigned long)cur);
         return 1;
+    }
+    /* GTAVI Unlock FPS's own frame generation (fg=1) also hooks sceVideoOutSubmitFlip (GOT 0xa3eaa70) with code in the
+     * eboot's padding. m2inj.c took RegisterBuffers2 from it; its SubmitFlip hook is put back to the system's function
+     * here, so only one frame generator touches the display (fork, 2026-12-03) */
+    {
+        const uintptr_t sfg = base + 0xa3eaa70u;
+        uint64_t v = 0;
+        if (rd(pid, sfg, &v, 8) == 0 && v >= base + 0x8f69300u && v < base + 0x8f6c000u) {
+            const char *const vl[] = {"libSceVideoOut.sprx"};
+            const uintptr_t real = lib_sym(pid, vl, 1, "sceVideoOutSubmitFlip");
+            if (real && set_got(pid, sfg, real, NULL) == 0)
+                out("SubmitFlip was hooked by another mod (%#lx: GTAVI Unlock FPS's own frame generation, fg=1?): put "
+                    "back to the system's function - set fg=0 in /data/gtavi-unlockfps/fps.txt\n",
+                    (unsigned long)v);
+        }
     }
     const char *const kl[] = {"libkernel.sprx", "libkernel_sys.sprx", "libkernel_web.sprx"};
     const char *const lc[] = {"libc.sprx", "libSceLibcInternal.sprx", "libkernel.sprx", "libkernel_sys.sprx",
@@ -537,6 +569,7 @@ dyn_done:
     memset(&s, 0, sizeof(s));
     s.magic = A_MAGIC;
     s.orig_setflip = cur;
+    s.reg_shared_addr = reg; /* the module reads reg_shared there (v0.7: its place depends on the launch's layout) */
     s.fn_create = create;
     s.fn_usleep = usleep_fn;
     s.fn_mmap = mmap_fn;
@@ -631,7 +664,7 @@ dyn_done:
      * searchEnd = dms, after the game's 6.2 GiB block exists. */
     {
         struct reg_shared rs;
-        if (rd(pid, base + VA_REG_DATA, &rs, sizeof(rs)) == 0 && rs.magic == REG_MAGIC) {
+        if (rd(pid, reg, &rs, sizeof(rs)) == 0 && rs.magic == REG_MAGIC) {
             s.dms = (uint64_t)rs.dms;
             if (rs.mod_region != 0 && rs.mod_region_bytes >= total_size) {
                 s.alloc_pre = rs.mod_region;

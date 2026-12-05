@@ -219,6 +219,9 @@ static int game_check(pid_t pid, uintptr_t base) {
             {0x8f6a400, 506, "VI-Patch Weather fix"},
             {0x8f6b880, 79, "VI-Patch Unlock hidden settings (payload)"},
             {0x8f6bfa8, 80, "VI-Patch FOV (payload)"},
+            {0x8f6ae70, 312, "VI-Patch Custom radio icon hook"},
+            {0x8f6afe0, 20, "VI-Patch Custom radio no-song-line cave"},
+            {0x8f6b9a0, 591, "VI-Patch Custom radio wave-player cave"},
         };
         static uint8_t cave[FP_CAVE_LEN];
         if (rd(pid, base + FP_CAVE_VA, cave, sizeof(cave)) == 0) {
@@ -328,9 +331,10 @@ static const char *sym_name(uint64_t a) {
 }
 
 /* ---- attached mode: the game is already running (run after the frame generation payload) ----
- * Reads the launch hook's record (reg_shared, eboot+0xe7c6000) and watches it: how many times the game registered
- * display buffers, what its last registration was, and where ours went. Read-only like the rest. */
-#define VA_REG_DATA 0xe7c6000u
+ * Reads the launch hook's record (reg_shared: eboot+0xe7c6000, or +0xe7c5600 beside other code mods) and watches it:
+ * how many times the game registered display buffers, what its last registration was, and where ours went. Read-only
+ * like the rest. */
+static uint32_t VA_REG_DATA = REG_DATA_VA_MAIN; /* attached(): whichever of the two holds the record */
 static void dump_reg(const struct reg_shared *r) {
     out("  registrations seen %lu | last call: handle %#lx set %lu start %lu count %lu attr %#lx\n",
         (unsigned long)r->seen_calls, (unsigned long)r->last[0], (unsigned long)r->last[1], (unsigned long)r->last[2],
@@ -351,6 +355,8 @@ static int attached(pid_t pid) {
     const uintptr_t base = (uintptr_t)kernel_dynlib_mapbase_addr(pid, 0);
     static struct reg_shared r;
     out("[A] attached to the running game (pid %d, eboot base %#lx)\n", (int)pid, (unsigned long)base);
+    if (base && (rd(pid, base + VA_REG_DATA, &r, sizeof(r)) != 0 || r.magic != REG_MAGIC))
+        VA_REG_DATA = REG_DATA_VA;
     if (!base || rd(pid, base + VA_REG_DATA, &r, sizeof(r)) != 0 || r.magic != REG_MAGIC) {
         out("  no launch hook record in this game (magic %#lx): the frame generation payload did not hook this launch.\n"
             "  For the firmware measurements, close the game, run fwprobe, then launch it.\nfwprobe: done\n",
@@ -464,7 +470,7 @@ int main(void) {
     const int gc = game_check(pid, base);
     out("  -> %s\n", gc ? "PASS: this is the build the addresses are for"
                         : "DIFFERS: the payload logs it and continues (each write is checked against its own original "
-                          "bytes; the code cave must be empty)");
+                          "bytes; the code area must have room for ours)");
     notify("fwprobe: game detected, game check %s.\nLoad your save into the world - about %d s left.",
            gc ? "PASS" : "differs", WATCH_S);
     {
