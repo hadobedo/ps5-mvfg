@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
-"""Patch /tmp/lsfg-src so the backend's frame images and output image are CPU-mapped
+"""Patch $G6_STAGE/lsfg-src so the backend's frame images and output image are CPU-mapped
 (host-visible VMA allocations), so the game's module can CPU-copy the game's just-flipped
 4K buffer in and the generated frame out. Everything else stays GPU-only.
 Anchors must match exactly once. Run AFTER the marker patches."""
+import os as _os_stage
+STAGE = (_os_stage.environ.get("G6_STAGE") or "/tmp")  # where setup.sh stages the build inputs
 import sys
 
 def patch(src, subs):
@@ -17,14 +19,14 @@ def patch(src, subs):
     print(f"patched {src} ({len(subs)} edits)")
 
 # ---- lsfg_vk.h: declare CreateHostImage ----
-patch("/tmp/lsfg-src/lsfg_vk.h", [
+patch(STAGE + "/lsfg-src/lsfg_vk.h", [
     ("Image CreateImage(const Device& device, const VkImageCreateInfo& info);",
      "Image CreateImage(const Device& device, const VkImageCreateInfo& info);\n"
      "Image CreateHostImage(const Device& device, const VkImageCreateInfo& info, void** mapped);"),
 ])
 
 # ---- lsfg_vk.cpp: implement CreateHostImage (before CreateUploadBuffer) ----
-patch("/tmp/lsfg-src/lsfg_vk.cpp", [
+patch(STAGE + "/lsfg-src/lsfg_vk.cpp", [
     ("Buffer CreateUploadBuffer(const Device& device, VkDeviceSize size, VkBufferUsageFlags usage)",
      "/* the game (M3d): an image in host-visible memory with its mapping returned, so the module\n"
      " * can CPU-copy the game's buffers in and the generated frame out. */\n"
@@ -55,7 +57,7 @@ patch("/tmp/lsfg-src/lsfg_vk.cpp", [
 ])
 
 # ---- lsfg_common.cpp: CreateChainImage gains a mapped out-param; LsfgImage gains host_visible ----
-patch("/tmp/lsfg-src/lsfg_common.cpp", [
+patch(STAGE + "/lsfg-src/lsfg_common.cpp", [
     ("Image CreateChainImage(const Device& device, VkExtent2D extent, VkFormat format, VkImageUsageFlags usage)\n"
      "\t{",
      "Image CreateChainImage(const Device& device, VkExtent2D extent, VkFormat format, VkImageUsageFlags usage,\n"
@@ -80,7 +82,7 @@ patch("/tmp/lsfg-src/lsfg_common.cpp", [
 ])
 
 # ---- lsfg_common.h: LsfgImage's ctor flag, mapped member, accessor ----
-patch("/tmp/lsfg-src/lsfg_common.h", [
+patch(STAGE + "/lsfg-src/lsfg_common.h", [
     ("\tLsfgImage(const Device& device, VkExtent2D extent_, VkFormat format = LSFG_DEFAULT_FORMAT,\n"
      "\t\tVkImageUsageFlags usage = LSFG_DEFAULT_USAGE);",
      "\tLsfgImage(const Device& device, VkExtent2D extent_, VkFormat format = LSFG_DEFAULT_FORMAT,\n"
@@ -94,7 +96,7 @@ patch("/tmp/lsfg-src/lsfg_common.h", [
 ])
 
 # ---- lsfg_chain.cpp: the input frames become host-visible ----
-patch("/tmp/lsfg-src/lsfg_chain.cpp", [
+patch(STAGE + "/lsfg-src/lsfg_chain.cpp", [
     ("        image = LsfgImage(device, extent, format,\n"
      "                          VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |\n"
      "                              VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT);",
@@ -105,7 +107,7 @@ patch("/tmp/lsfg-src/lsfg_chain.cpp", [
 ])
 
 # ---- lsfg_backend.cpp/h: the output image becomes host-visible + mapped accessors ----
-patch("/tmp/lsfg-src/lsfg_backend.cpp", [
+patch(STAGE + "/lsfg-src/lsfg_backend.cpp", [
     ("\tm_output = std::make_unique<LsfgImage>(m_device, extent, kOutputFormat,\n"
      "\t\tVK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);",
      "\tm_output = std::make_unique<LsfgImage>(m_device, extent, kOutputFormat,\n"
@@ -129,7 +131,7 @@ patch("/tmp/lsfg-src/lsfg_backend.cpp", [
      "\treturn m_output ? m_output->Mapped() : nullptr;\n"
      "}"),
 ])
-patch("/tmp/lsfg-src/lsfg_backend.h", [
+patch(STAGE + "/lsfg-src/lsfg_backend.h", [
     ("\tVkImage OutputImage() const;",
      "\tVkImage OutputImage() const;\n"
      "\tvoid* FrameMapped() const;  /* the game: the current frame image's CPU mapping */\n"

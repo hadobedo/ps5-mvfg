@@ -1,5 +1,7 @@
+import os as _os_stage
+STAGE = (_os_stage.environ.get("G6_STAGE") or "/tmp")  # where setup.sh stages the build inputs
 import re
-src = "/tmp/lsfg-src/lsfg_chain.cpp"
+src = STAGE + "/lsfg-src/lsfg_chain.cpp"
 text = open(src).read()
 
 decl = 'extern "C" void lsfg_mark(int n);\n'
