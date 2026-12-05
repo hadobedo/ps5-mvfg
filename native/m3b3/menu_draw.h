@@ -78,7 +78,7 @@ enum
     IT_WSTORY,   /* game patches: Story Mode Weather Fix (VI-Patch's Weather fix 3.3: the season follows the story
                   * chapter; /data/ps5-fg/switches/patch-weather-story, next launch; one weather patch at a time with
                   * IT_WEATHER) */
-    IT_TIMING,   /* tuning: each block right after its own frame, or a frame later (early.inc, /data/ps5-fg-late) */
+    IT_TIMING,   /* tuning: each block right after its own frame, or a frame later (early.inc, /data/ps5-fg/switches/late) */
     IT_COUNT
 };
 /* the rows' values (a row's last name, past the ones a press steps through, is shown only: switches set by hand that

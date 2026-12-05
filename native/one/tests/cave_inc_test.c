@@ -38,7 +38,7 @@ static uint8_t g_tail[TAIL_HI - TAIL_LO];
 static uint64_t g_got;            /* 0 = not linked yet */
 static int g_has_libc, g_libc_readable;
 static char g_dir[256], g_vip[300], g_unl[300];
-static int g_flag_eboot, g_flag_libc; /* /data/ps5-fg-cave-eboot, /data/ps5-fg-cave-libc */
+static int g_flag_eboot, g_flag_libc; /* /data/ps5-fg/switches/cave-eboot, /data/ps5-fg/switches/cave-libc */
 
 static uint8_t *at(uintptr_t a, size_t n) {
     if (a >= BASE + 0x8f69300u && a + n <= BASE + 0x8f6c000u)
@@ -87,9 +87,9 @@ static intptr_t kernel_dynlib_mapbase_addr(pid_t pid, uint32_t h) {
     return h == 7 ? (intptr_t)LIBC : 0;
 }
 static int test_stat(const char *p, struct stat *st) {
-    if (!strcmp(p, "/data/ps5-fg-cave-eboot"))
+    if (!strcmp(p, "/data/ps5-fg/switches/cave-eboot"))
         return g_flag_eboot ? 0 : -1;
-    if (!strcmp(p, "/data/ps5-fg-cave-libc"))
+    if (!strcmp(p, "/data/ps5-fg/switches/cave-libc"))
         return g_flag_libc ? 0 : -1;
     if (!strncmp(p, "/data/", 6))
         return -1; /* no other switch set */

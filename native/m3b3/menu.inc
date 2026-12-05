@@ -1063,7 +1063,7 @@ static void menu_write_switches(void)
     }
     flag_set("antilag", g_ival[IT_ANTILAG] == 1); /* live: antilag_poll reads /data/ps5-fg/switches/antilag */
     flag_set("upscale-keep", g_ival[IT_ULKEEP] == 1); /* read at the next launch (ul_start_native) */
-    flag_set("late", g_ival[IT_TIMING] == 1);     /* live: early_poll reads /data/ps5-fg-late */
+    flag_set("late", g_ival[IT_TIMING] == 1);     /* live: early_poll reads /data/ps5-fg/switches/late */
     flag_set("stats", (g_ival[IT_OVERLAY] & OVL_STATS) != 0); /* at once (the menu thread follows the value) */
     /* the game patches: the one payload applies them at the next launch (native/one/patches.inc). GPU memory and the
      * close game fix are no menu rows any more: GPU memory goes on by itself where it is needed, the close fix is on
