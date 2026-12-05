@@ -12,12 +12,14 @@ every module's bindings match the layouts below.
   - lossless_dll.h: the QualityShader ids; lossless_dll.cpp: the ids read from the DLL are 257..279 (+ 255, 256).
 Run on the /tmp work copy LAST, after the other LSFG patches (setup.sh, G6_LSFG_QUALITY=1). Anchors must match once.
 """
+import os as _os_stage
+STAGE = (_os_stage.environ.get("G6_STAGE") or "/tmp")  # where setup.sh stages the build inputs
 import os
 import shutil
 import sys
 
 TAG = "the game quality"
-S = "/tmp/lsfg-src/"
+S = STAGE + "/lsfg-src/"
 HERE = os.path.dirname(os.path.abspath(__file__))
 
 
