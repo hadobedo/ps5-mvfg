@@ -7,6 +7,10 @@
 #define A_MAGIC UINT64_C(0x6132334d46355350) /* "PS5FM32a" */
 #define A_PLACEHOLDER UINT64_C(0x5a5a4132425a5a5a)
 
+/* m3b3c's alloc_shared: beside reg_shared in frame generation's .bss slice when other code mods are installed, at main's
+ * eboot+0xe7c7000 otherwise (m2r/reg_shared.h REG_DATA_VA / REG_DATA_VA_MAIN) */
+#define ALLOC_DATA_VA 0xe7c5b80u
+#define ALLOC_DATA_VA_MAIN 0xe7c7000u
 struct alloc_shared {
     uint64_t magic;
     uint64_t orig_setflip;
@@ -89,4 +93,7 @@ struct alloc_shared {
     uint64_t fn_thread_name; /* int sceKernelGetThreadName(uint32_t tid, char *name) */
     uint64_t fn_soc_clock;   /* int sceKernelGetSocClock(uint32_t domains[32]) - [20] = GPU MHz */
     uint64_t fn_soc_power;   /* int sceKernelGetSocPowerConsumption(uint32_t raw[28]) - mW in raw[lane * 3] */
+    /* v0.7: reg_shared's runtime address (the layout of this launch, reg_shared.h); 0 = an older loader: main's place.
+     * Appended: every field above keeps its offset (the pinned 30->60 module reads none of this). */
+    uint64_t reg_shared_addr;
 };
