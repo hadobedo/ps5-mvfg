@@ -395,7 +395,7 @@ static void test_apply(const char *repo_xml) {
 
     up_load();
     CHECK(up_nfiles == 2, "files read %d (the other game's is skipped)", up_nfiles);
-    CHECK(up_n == 22 + 14, "entries %d (22 + 14: the duplicate once, Weather and the two ImageBase 0 included)", up_n);
+    CHECK(up_n == 23 + 14, "entries %d (23 + 14: the duplicate once, Weather and the two ImageBase 0 included)", up_n);
     /* V0.10 TEST 2: the repo's own Story Mode Weather Fix entry hooks 0x0191bf25 too - on this page it points to the
      * built-in row like any XML Weather fix */
     CHECK(find("Story Mode Weather Fix") && find("Story Mode Weather Fix")->state == UP_NA &&
