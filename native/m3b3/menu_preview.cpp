@@ -180,6 +180,8 @@ int main(int argc, char **argv)
     check("upscaler stuck", 0, MD_UPS_STUCK_HELP);
     check("render off", 0, MD_RENDER_OFF_HELP);
     check("output off", 0, MD_OUT_OFF_HELP);
+    for (int i = 0; i < 5; i++)
+        check("no lsfg", i, MD_GEN_NOLSFG_HELP[i]);
     check("pro graphics", 0, MD_PROGFX_HELP[0]), check("pro graphics", 1, MD_PROGFX_HELP[1]);
     check("pro graphics taa", 0, MD_PROGFX_TAA_HELP[0]), check("pro graphics taa", 1, MD_PROGFX_TAA_HELP[1]);
     for (int i = 0; i < 4; i++)
