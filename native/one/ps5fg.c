@@ -40,6 +40,7 @@
 
 #include "reg_shared.h"
 #include "alloc_shared.h"
+#include "../m3b3/fm_bridge.h"
 #include "proc_write.h"
 
 int m2inj_main(void);
@@ -117,6 +118,11 @@ static int g_lay_mods = 0; /* 1 = beside other code mods */
 _Static_assert(VA_COUNT_MODS + 8u <= REG_DATA_VA, "the stub counter overlaps reg_shared");
 _Static_assert(REG_DATA_VA + sizeof(struct reg_shared) <= ALLOC_DATA_VA, "reg_shared overlaps alloc_shared");
 _Static_assert(ALLOC_DATA_VA + sizeof(struct alloc_shared) <= 0xe7c6000u, "alloc_shared runs into VI-Patch's state");
+/* GTA6-FM's bridge (m3b3/fm_bridge.h) beside other mods: past alloc_shared, before VI-Patch's state; in main's layout
+ * past mv_pub and before reg_shared */
+_Static_assert(ALLOC_DATA_VA + sizeof(struct alloc_shared) <= FM_BRIDGE_OFF_MODS, "fm_bridge overlaps alloc_shared");
+_Static_assert(FM_BRIDGE_OFF_MODS + sizeof(struct fm_bridge) <= 0xe7c6000u, "fm_bridge runs into VI-Patch's state");
+_Static_assert(FM_BRIDGE_OFF + sizeof(struct fm_bridge) <= REG_DATA_VA_MAIN, "fm_bridge runs into main's reg_shared");
 /* main's layout: reg_shared, alloc_shared, then the counter in the image's last 8 bytes */
 _Static_assert(REG_DATA_VA_MAIN + sizeof(struct reg_shared) <= ALLOC_DATA_VA_MAIN, "reg_shared overlaps alloc_shared");
 _Static_assert(ALLOC_DATA_VA_MAIN + sizeof(struct alloc_shared) <= VA_COUNT_MAIN, "alloc_shared overlaps the counter");

@@ -27,9 +27,17 @@
  * module's own direct-memory heap gets no chunks late in the game (2026-11-30: 79 tries, 0 chunks); direct memory at the
  * first opening is only the fallback. */
 #include "menu_draw.h"
+#include "fm_bridge.h"
+/* where the bridge is: main's 0xe7c5800, or 0xe7c5e00 when reg_shared sits in the .bss slice beside other code mods
+ * (#148: REG_STRUCT_ADDR = eboot + 0xe7c5600, whose struct covers 0xe7c5800) - fm_bridge.h */
+static inline uint64_t fm_bridge_va(void)
+{
+    return GAME_BASE + (REG_STRUCT_ADDR == GAME_BASE + REG_DATA_VA ? FM_BRIDGE_OFF_MODS : FM_BRIDGE_OFF);
+}
 #define G6_HAS_MENU 1 /* lsfg_test.cpp: give the menu its memory at bring-up */
 
 #define MENU_PAD_GOT (GAME_BASE + 0xa3ea780ull) /* scePadReadState */
+#define PAD0_HELD_ADDR (GAME_BASE + 0xe063660ull) /* game's internal DPad state (secondary read path) */
 #define MB_OPTIONS 0x8u
 #define MB_UP 0x10u
 #define MB_RIGHT 0x20u
@@ -1487,7 +1495,11 @@ static uint32_t menu_pad_merge(int32_t handle, uint32_t b, uint64_t now)
 static int32_t menu_pad_hook(int32_t handle, void *data)
 {
     hitch_pad(tsc()); /* the game's frame starts (TEST 5C), before anti-lag's sleep */
-    antilag_on_pad_pre(handle, g_menu_open);
+    volatile struct fm_bridge *fbr_pre = (volatile struct fm_bridge *)(uintptr_t)fm_bridge_va();
+    bool any_menu = g_menu_open || (fbr_pre->magic == FM_BRIDGE_MAGIC && fbr_pre->fm_menu_open);
+    antilag_on_pad_pre(handle, any_menu);
+    if (any_menu)
+        *(volatile uint32_t *)(uintptr_t)PAD0_HELD_ADDR = 0;
     const int32_t rc = ((pad_read_fn)(uintptr_t)g_menu_orig_pad)(handle, data);
     g_menu_pad_calls++;
     if (rc != 0 || !data)
@@ -1501,7 +1513,15 @@ static int32_t menu_pad_hook(int32_t handle, void *data)
     const uint64_t now = tsc();
     const uint32_t b = menu_pad_merge(handle, own & 0x7fffffffu, now);
     menu_input(b, now);
-    const bool mask = g_menu_open || g_mpad_hold || (b & MENU_COMBO) == MENU_COMBO;
+    bool mask = g_menu_open || g_mpad_hold || (b & MENU_COMBO) == MENU_COMBO;
+    volatile struct fm_bridge *fbr = (volatile struct fm_bridge *)(uintptr_t)fm_bridge_va();
+    if (fbr->magic == FM_BRIDGE_MAGIC)
+    {
+        if (fbr->fm_menu_open) mask = true;
+        fbr->pad_buttons = b;
+        fbr->mvfg_menu_open = g_menu_open ? 1u : 0u;
+        fbr->pad_seq++;
+    }
     __atomic_store_n(&g_mpad_lock, 0, __ATOMIC_RELEASE);
     if (mask)
     {
@@ -1509,6 +1529,7 @@ static int32_t menu_pad_hook(int32_t handle, void *data)
         d[4] = d[5] = d[6] = d[7] = 0x80; /* sticks centred */
         d[8] = d[9] = 0;                  /* triggers released */
         d[52] = 0;                        /* ScePadData.touchData.touchNum: no touches */
+        *(volatile uint32_t *)(uintptr_t)PAD0_HELD_ADDR = 0; /* zero the game's secondary DPad read path */
         g_menu_masked++;
     }
     return rc;
@@ -1986,7 +2007,7 @@ static void menu_frame_copy(void *dst, const void *src, size_t bytes, bool gpu_s
     }
     g_menu_last_show = tsc();
     const bool hdr = menu_hdr_now();
-    md_layer ly[3];
+    md_layer ly[4];
     int n = 0;
     bool menu_claimed = false, stats_claimed = false, banner_claimed = false;
     if (g_menu_open)
@@ -2010,6 +2031,22 @@ static void menu_frame_copy(void *dst, const void *src, size_t bytes, bool gpu_s
         banner_claimed = true;
         if (f >= 0 && g_bpic.hdr[f] == hdr)
             ly[n++] = md_layer{MS_BTX0, MS_TY0, MS_TW, MS_TH, g_bpic.col[f], g_bpic.alpha[f], hdr};
+    }
+    {
+        const volatile struct fm_bridge *fbr =
+            (const volatile struct fm_bridge *)(uintptr_t)fm_bridge_va();
+        if (fbr->magic == FM_BRIDGE_MAGIC && fbr->fm_magic == FM_LAYER_MAGIC &&
+            fbr->fm_active && fbr->fm_col_va && (bool)fbr->fm_hdr == hdr && n < 4)
+        {
+            ly[n].tx0 = fbr->fm_tx0;
+            ly[n].ty0 = fbr->fm_ty0;
+            ly[n].tw  = fbr->fm_tw;
+            ly[n].th  = fbr->fm_th;
+            ly[n].col = (const uint32_t *)(uintptr_t)fbr->fm_col_va;
+            ly[n].alpha = fbr->fm_alpha_va ? (const uint8_t *)(uintptr_t)fbr->fm_alpha_va : nullptr;
+            ly[n].hdr = hdr;
+            n++;
+        }
     }
     if (!n)
         frame_copy(dst, src, bytes, gpu_src); /* nothing to blend (yet): the next frame has it */
@@ -2133,6 +2170,22 @@ static void menu_install(void)
          (long long)g_menu_dms_mib, g_hz_offered > 0 ? "yes" : g_hz_offered == 0 ? "no" : "not asked yet",
          g_ival[IT_PRESET] < g_mp_n ? g_mp[g_ival[IT_PRESET]].name : "CUSTOM / STOCK");
     md_init_tiling();
+    {
+        volatile struct fm_bridge *fbr = (volatile struct fm_bridge *)(uintptr_t)fm_bridge_va();
+        memset((void *)fbr, 0, sizeof(struct fm_bridge));
+        void *b0 = aligned_alloc(64, FM_BUF_BYTES);
+        void *b1 = aligned_alloc(64, FM_BUF_BYTES);
+        if (b0) memset(b0, 0, FM_BUF_BYTES);
+        if (b1) memset(b1, 0, FM_BUF_BYTES);
+        fbr->buf_va[0] = (uint64_t)(uintptr_t)b0;
+        fbr->buf_va[1] = (uint64_t)(uintptr_t)b1;
+        fbr->buf_bytes = FM_BUF_BYTES;
+        fbr->magic = FM_BRIDGE_MAGIC;
+        flog("/data/ps5-fg/logs/ps5-worker.txt", "menu: fm_bridge at %#llx buf[0]=%#llx buf[1]=%#llx (%u KiB each)\n",
+             (unsigned long long)fm_bridge_va(),
+             (unsigned long long)fbr->buf_va[0], (unsigned long long)fbr->buf_va[1],
+             (unsigned)FM_BUF_BYTES >> 10);
+    }
     g_menu_install_t = tsc();
     const uint64_t cur = *(volatile uint64_t *)(uintptr_t)MENU_PAD_GOT;
     if (!cur || (cur >= GAME_BASE && cur < GAME_BASE + 0xe7c8000ull))
