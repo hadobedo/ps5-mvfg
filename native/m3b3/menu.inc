@@ -34,6 +34,13 @@ static inline uint64_t fm_bridge_va(void)
 {
     return GAME_BASE + (REG_STRUCT_ADDR == GAME_BASE + REG_DATA_VA ? FM_BRIDGE_OFF_MODS : FM_BRIDGE_OFF);
 }
+/* GTA6-FM wants its layer on screen: then no frame goes out on the game's own flip (Mode OFF / UNLOCKED), it is drawn
+ * into our copy like the menu (off_direct_ok) */
+static inline bool fm_layer_wanted(void)
+{
+    const volatile struct fm_bridge *fbr = (const volatile struct fm_bridge *)(uintptr_t)fm_bridge_va();
+    return fbr->magic == FM_BRIDGE_MAGIC && fbr->fm_magic == FM_LAYER_MAGIC && fbr->fm_active;
+}
 #define G6_HAS_MENU 1 /* lsfg_test.cpp: give the menu its memory at bring-up */
 
 #define MENU_PAD_GOT (GAME_BASE + 0xa3ea780ull) /* scePadReadState */
@@ -2033,20 +2040,51 @@ static void menu_frame_copy(void *dst, const void *src, size_t bytes, bool gpu_s
             ly[n++] = md_layer{MS_BTX0, MS_TY0, MS_TW, MS_TH, g_bpic.col[f], g_bpic.alpha[f], hdr};
     }
     {
-        const volatile struct fm_bridge *fbr =
-            (const volatile struct fm_bridge *)(uintptr_t)fm_bridge_va();
-        if (fbr->magic == FM_BRIDGE_MAGIC && fbr->fm_magic == FM_LAYER_MAGIC &&
-            fbr->fm_active && fbr->fm_col_va && (bool)fbr->fm_hdr == hdr && n < 4 &&
-            fbr->fm_tw && fbr->fm_th && fbr->fm_tw <= FM_MAX_TW && fbr->fm_th <= FM_MAX_TH) /* t65: never past the buffers */
+        volatile struct fm_bridge *fbr = (volatile struct fm_bridge *)(uintptr_t)fm_bridge_va();
+        if (fbr->magic == FM_BRIDGE_MAGIC)
         {
-            ly[n].tx0 = fbr->fm_tx0;
-            ly[n].ty0 = fbr->fm_ty0;
-            ly[n].tw  = fbr->fm_tw;
-            ly[n].th  = fbr->fm_th;
-            ly[n].col = (const uint32_t *)(uintptr_t)fbr->fm_col_va;
-            ly[n].alpha = fbr->fm_alpha_va ? (const uint8_t *)(uintptr_t)fbr->fm_alpha_va : nullptr;
-            ly[n].hdr = hdr;
-            n++;
+            fbr->mvfg_hdr = hdr ? 1u : 0u;
+            /* why the layer is not drawn (0 = drawn), logged once each time it changes */
+            const char *why = nullptr;
+            if (fbr->fm_magic != FM_LAYER_MAGIC)
+                why = "no layer descriptor (fm_magic)";
+            else if (!fbr->fm_active)
+                why = "fm_active 0";
+            else if (!fbr->fm_col_va)
+                why = "fm_col_va 0";
+            else if ((fbr->fm_hdr != 0) != hdr)
+                why = hdr ? "the layer is SDR, the display buffers are 10-bit (HDR) - fm_hdr must follow mvfg_hdr"
+                          : "the layer is HDR, the display buffers are 8-bit (SDR) - fm_hdr must follow mvfg_hdr";
+            else if (hdr && !fbr->fm_alpha_va)
+                why = "an HDR layer without fm_alpha_va";
+            else if (!fbr->fm_tw || !fbr->fm_th || fbr->fm_tw > FM_MAX_TW || fbr->fm_th > FM_MAX_TH)
+                why = "tile count outside 1..FM_MAX_TW x 1..FM_MAX_TH";
+            else if (fbr->fm_tx0 + fbr->fm_tw > MD_BUF_TPR || fbr->fm_ty0 + fbr->fm_th > MENU_FRAME_BYTES / 65536u / MD_BUF_TPR)
+                why = "tiles past the display's 30 x 17 grid";
+            else if (n >= 4)
+                why = "no layer slot left";
+            static const char *s_last = "start";
+            if (why != s_last)
+            {
+                s_last = why;
+                flog("/data/ps5-fg/logs/ps5-worker.txt",
+                     "menu: GTA6-FM layer %s%s (tiles %u,%u %ux%u, fm_hdr %u, display %s, %u bytes a frame)\n",
+                     why ? "NOT drawn: " : "drawn", why ? why : "", (unsigned)fbr->fm_tx0, (unsigned)fbr->fm_ty0,
+                     (unsigned)fbr->fm_tw, (unsigned)fbr->fm_th, (unsigned)fbr->fm_hdr, hdr ? "HDR" : "SDR",
+                     (unsigned)bytes);
+            }
+            fbr->mvfg_fm_drawn = why ? 0u : 1u;
+            if (!why)
+            {
+                ly[n].tx0 = fbr->fm_tx0;
+                ly[n].ty0 = fbr->fm_ty0;
+                ly[n].tw = fbr->fm_tw;
+                ly[n].th = fbr->fm_th;
+                ly[n].col = (const uint32_t *)(uintptr_t)fbr->fm_col_va;
+                ly[n].alpha = fbr->fm_alpha_va ? (const uint8_t *)(uintptr_t)fbr->fm_alpha_va : nullptr;
+                ly[n].hdr = hdr;
+                n++;
+            }
         }
     }
     if (!n)

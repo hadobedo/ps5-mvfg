@@ -48,5 +48,8 @@ struct fm_bridge
     uint32_t fm_active;      /* 1 = composite this layer; 0 = skip */
     uint32_t fm_menu_open;   /* 1 = FM's menu is showing — MVFG should suppress game pad */
     uint64_t fm_seq;         /* bumped by GTA6-FM on every update */
+    /* appended (t66): written by MVFG every shown frame - existing offsets unchanged */
+    uint32_t mvfg_hdr;       /* 1 = MVFG's display buffers are 10-bit (HDR): the layer is drawn only when fm_hdr matches */
+    uint32_t mvfg_fm_drawn;  /* 1 = MVFG composited the layer into the last shown frame */
 };
 _Static_assert(sizeof(struct fm_bridge) <= 0x100, "fm_bridge outgrew its 0x100 bytes");

@@ -2740,7 +2740,7 @@ static bool off_direct_ok(void)
 {
     /* the status banner (menu.inc menu_note) is drawn only into our copied frames, and "FRAME GEN ON" waits for the
      * frame rates the present thread measures: copies while it shows */
-    return g_off_direct && g_gens == 0 && !g_hold2 && !g_menu_open && !menu_ovl_on() && !menu_note_on() &&
+    return g_off_direct && g_gens == 0 && !g_hold2 && !g_menu_open && !menu_ovl_on() && !menu_note_on() && !fm_layer_wanted() &&
            __atomic_load_n(&g_capture_left, __ATOMIC_ACQUIRE) <= 0 && __atomic_load_n(&g_ui_real_left, __ATOMIC_ACQUIRE) <= 0;
 }
 
