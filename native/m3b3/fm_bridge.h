@@ -13,12 +13,12 @@
 #include <stdint.h>
 
 #define FM_BRIDGE_OFF  0xe7c5800u      /* main's layout */
-#define FM_BRIDGE_OFF_MODS 0xe7c5e00u /* beside other code mods (#148's layout) */
+#define FM_BRIDGE_OFF_MODS 0xe7c5e00u /* beside other code mods (#148's layout); GTA6-FM: FM_BRIDGE_OFF_ALT */
 #define FM_BRIDGE_MAGIC UINT64_C(0x4742444d46365347) /* "GS6FMDBG" */
 #define FM_LAYER_MAGIC  UINT64_C(0x5259414c4d465347) /* "GSFMLAYR" */
 
 #define FM_MAX_TW 4u   /* max tiles wide  (512px) */
-#define FM_MAX_TH 6u   /* max tiles tall  (768px) */
+#define FM_MAX_TH 8u   /* max tiles tall  (1024px) - must match GTA6-FM's fm_bridge.h (v3: 8) */
 #define FM_TILE_TEXELS 16384u /* 128x128 texels per tile */
 /* per-buffer sizes */
 #define FM_COL_BYTES   (FM_MAX_TW * FM_MAX_TH * FM_TILE_TEXELS * 4u)  /* ~1.5 MiB */

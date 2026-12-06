@@ -2036,7 +2036,8 @@ static void menu_frame_copy(void *dst, const void *src, size_t bytes, bool gpu_s
         const volatile struct fm_bridge *fbr =
             (const volatile struct fm_bridge *)(uintptr_t)fm_bridge_va();
         if (fbr->magic == FM_BRIDGE_MAGIC && fbr->fm_magic == FM_LAYER_MAGIC &&
-            fbr->fm_active && fbr->fm_col_va && (bool)fbr->fm_hdr == hdr && n < 4)
+            fbr->fm_active && fbr->fm_col_va && (bool)fbr->fm_hdr == hdr && n < 4 &&
+            fbr->fm_tw && fbr->fm_th && fbr->fm_tw <= FM_MAX_TW && fbr->fm_th <= FM_MAX_TH) /* t65: never past the buffers */
         {
             ly[n].tx0 = fbr->fm_tx0;
             ly[n].ty0 = fbr->fm_ty0;
