@@ -5,6 +5,8 @@
 #define M3B3C_LOG one_log_module  /* ps5fg.c */
 #define M3B3C_CAVE one_cave_thread /* ps5fg.c (cave.inc): the threadblob's place, around other mods (v0.6) */
 uintptr_t one_cave_thread(int pid, uintptr_t base);
+#define M3B3C_DATA one_alloc_data  /* ps5fg.c (cave.inc): alloc_shared's place in this launch's layout (v0.7) */
+#define M3B3C_REG one_reg_data     /* ps5fg.c (cave.inc): reg_shared's */
 #define main m3b3c_main
 int m3b3c_main(void);
 #include "m3b3c.c"
