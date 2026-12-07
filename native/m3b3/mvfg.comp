@@ -43,6 +43,11 @@
  * check for pixels with one visible sample, /data/ps5-fg/switches/noshadowhold, bit 17) */
 #define MVFG_R17_TEMPORAL 1
 #endif
+/* the still-pixel HUD guess in the resolve (A and B equal at this place -> the unwarped pair). 1: as before when
+ * the exact UI masks are off; with them on it is skipped (see the resolve). 0: never (mreplay A/B). */
+#ifndef MVFG_STILL_RULES
+#define MVFG_STILL_RULES 1
+#endif
 #ifndef MVFG_HDR_STILL_EDGE
 #define MVFG_HDR_STILL_EDGE 0
 #endif
@@ -1719,7 +1724,14 @@ void main()
      * 6.87 on the bumper sets, 4.23 -> 4.42 on four older driving sets). r5: an option until judged on the console -
      * off by default (both rules as before); /data/ps5-fg/switches/nostillmean (bit 18) leaves them out. */
     const bool uiKnown = (exact || marks) && (pc.hud_mask & 262144u) != 0u;
-    if (du < 3.0 && length(m) > 2.0 && !passing && !uiKnown)
+    /* With the exact UI masks on (bit 9) this guess is not needed - the UI pixels are held by the mask at the end -
+     * and in a dark scene it misfires: two dark texels that happen to match at the same place in A and B took the
+     * unwarped pair, so black dots stood on dark ground in a fast turn. Offline (mreplay, 4 calibration sets, PS5 Pro
+     * 13.60, 17-75 render px of motion between the two real frames): gross errors (> 48) 0.93 -> 0.56 % and dark
+     * dots 0.108 -> 0.039 % on the worst set, lower on all four. Kept as it was without the masks. (The rule below -
+     * both samples disagree, the place did not - stays: off, it lost on one set.) */
+    const bool still_rules = MVFG_STILL_RULES != 0 && !exact && !uiKnown; /* #212 by default, main's r5 switch too */
+    if (still_rules && du < 3.0 && length(m) > 2.0 && !passing)
         { o = (a0 + b0) * 0.5; rule = 4u; }
     /* overlays the game's vectors do not describe (the minimap's moving map, owner 2026-11-28; HUD markers): where
      * both warped samples are valid but clearly disagree while the same place barely changed, the same place wins.
