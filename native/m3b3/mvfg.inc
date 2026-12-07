@@ -2006,14 +2006,14 @@ static void es_install(void)
     g_es_orig_size = a;
     g_es_orig_write = b;
     const uint64_t page = ES_GOT_SIZE & ~0x3fffull;
-    if (mprotect((void *)(uintptr_t)page, 0x4000, 0x3) != 0)
+    if (got_mprotect((void *)(uintptr_t)page, 0x4000, 0x3) != 0)
     {
         flog(L, "early snapshot: mprotect refused the GOT page - not hooked\n");
         return;
     }
     *(volatile uint64_t *)(uintptr_t)ES_GOT_WRITE = (uint64_t)(uintptr_t)&es_write_hook; /* first: see above */
     *(volatile uint64_t *)(uintptr_t)ES_GOT_SIZE = (uint64_t)(uintptr_t)&es_size_hook;
-    const int back = mprotect((void *)(uintptr_t)page, 0x4000, 0x1);
+    const int back = got_mprotect((void *)(uintptr_t)page, 0x4000, 0x1);
     g_es_hooked = true;
     flog(L, "early snapshot: hooked the PSSR library's size query (%#llx) and command write (%#llx); RELRO back rc %d\n",
          (unsigned long long)a, (unsigned long long)b, back);
