@@ -35,3 +35,6 @@ jobs:
 
       - name: Code area layout host test
         run: bash native/one/tests/run_cave_layout_test.sh
+
+      - name: Code placement (cave.inc) host test
+        run: bash native/one/tests/run_cave_inc_test.sh

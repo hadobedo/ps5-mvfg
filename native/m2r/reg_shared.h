@@ -53,8 +53,17 @@
 #define REG_VA_GOT2 0xa3eb400u
 #define REG_VA_GOT2_LAZY 0x8f68c96u
 #define REG_VA_EBOOT_END 0xe7c8000u
-/* reg_shared sits at eboot+0xe7c6000 and alloc_shared at +0xe7c7000: only this much is ours. h2[] runs past
- * that page if all 64 entries fill, so the hook stops logging at the last entry that fits. */
+/* Where frame generation's data sits, decided at each launch (native/one cave.inc, v0.7):
+ *  - main's layout (no other code mod installed, and the 30->60 build always): reg_shared at eboot+0xe7c6000, alloc_shared
+ *    at +0xe7c7000, the world-wait counter in the image's last 8 bytes.
+ *  - with VI-Patch or GTAVI Unlock FPS installed: VI-Patch keeps its state at 0xe7c6000..0xe7c8000 (custom radio, gyro
+ *    aim, weather, FOV, 120 Hz), so ours goes in the .bss slice below it that no mod uses (0xe7c54e8..0xe7c6000, past the
+ *    game's own .bss; the module's published inputs are at 0xe7c5500 in both layouts).
+ * The module finds reg_shared through alloc_shared's reg_shared_addr (m3b3c writes it), so one module serves both. The
+ * allocation log keeps REG_H2_MAX entries in both (the game makes one or two allocations through hook2). */
+#define REG_DATA_VA 0xe7c5600u      /* struct reg_shared, beside other code mods */
+#define REG_DATA_VA_MAIN 0xe7c6000u /* struct reg_shared, main's layout */
+#define REG_H2_MAX 8u
 #define REG_SHARED_PAGE 0x1000u
 /* hook2's fixed offset in the reghook blob (reghook.ld places it, build.sh checks it, m2inj arms cave + this).
  * 0xC80, not the original 0xC00: reg_entry grew past 0xC00 with clang 21 (3082 bytes); hook2 (677) still ends
@@ -154,5 +163,5 @@ struct reg_shared {
         int64_t avail_rc;
         uint64_t avail_size;
         int64_t avail_phys;
-    } h2[64];
+    } h2[REG_H2_MAX];
 };

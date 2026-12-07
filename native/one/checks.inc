@@ -1,12 +1,15 @@
 /* checks.inc (included by ps5fg.c) - the safety checks a build for other consoles needs (HANDOFF item 57).
  *  one_verify_game: called by m2inj (M2INJ_VERIFY) the moment the game is linked, BEFORE it writes anything: the
  *    game's code must hash to the build these addresses were made for (fingerprint.h from
- *    native/tools/eboot_fingerprint.py) and the code cave must still be empty. Read-only (mdbg). It reports which
+ *    native/tools/eboot_fingerprint.py) and there must be room for our code (cave.inc). The fingerprint is read with
+ *    mdbg; cave.inc's placement is not read-only: on the libc.prx path it claims the module loader's place (ud2) at
+ *    this moment. It reports which
  *    of the regions differs, so a mismatch says where. ONE_DIAG (build.sh DIAG=1, item 58) downgrades a fingerprint
  *    mismatch to a WARNING and also prints the differing bytes - to learn what a tester's build differs in. It does
  *    NOT loosen the per-write guards (m2inj's stub/GOT checks, m3b3c's SetFlip check, the world-wait apply-original
  *    and cave-empty checks, mvview's apply-original check); those stay hard, so nothing is written to a wrong site.
- *    The code cave must still be empty even under ONE_DIAG (a non-empty cave = a module already resident).
+ *    The room check stays hard even under ONE_DIAG. Since v0.6 room means cl_place() fits our pieces around what
+ *    other mods already use (not an all-empty cave), and a module already resident is told by reg_shared's marker.
  *  tester_dll_ok (ONE_TESTER builds, which carry no Lossless.dll): the player's own Lossless.dll must be in
  *    /data/ps5-lsfg and be the version this was built and tested with. */
 #include "fingerprint.h"
@@ -55,8 +58,15 @@ int one_verify_game(int pid, uintptr_t base) {
     }
     /* v0.6: our code no longer needs the whole 8 KiB cave empty - it goes around other mods already in the game's text
      * padding (cave.inc). A module already resident is told by our shared struct's marker. */
-    uint64_t magic = 0;
-    const int resident = rd((pid_t)pid, base + VA_REG_DATA, &magic, sizeof(magic)) == 0 && magic == REG_MAGIC;
+    /* both layouts' places (v0.7, m2r/reg_shared.h): a payload of either kind may have loaded it */
+    int resident = 0;
+    {
+        const uint32_t at[2] = {REG_DATA_VA_MAIN, REG_DATA_VA};
+        for (int k = 0; k < 2 && !resident; k++) {
+            uint64_t magic = 0;
+            resident = rd((pid_t)pid, base + at[k], &magic, sizeof(magic)) == 0 && magic == REG_MAGIC;
+        }
+    }
     const int cave_ok = !resident && one_cave_compute((pid_t)pid, base);
     const int fp_ok = h == FP_HASH && mismatch == 0;
     out("game check: code fingerprint %016lx (expected %016lx), %d region(s) differ, code area %s\n",
