@@ -27,6 +27,9 @@ jobs:
       - name: Shader headers match their sources
         run: bash native/m3b3/check_spv_headers.sh
 
+      - name: Menus frame rate host test
+        run: bash native/m3b3/tests/run_menu_fps_test.sh
+
       - name: Firmware and reghook host test
         run: bash native/m2r/tests/run_hook_fw_test.sh
 

@@ -1069,6 +1069,62 @@ static uint64_t fit_vblank_checked(int32_t handle, int32_t *rc_out)
     /* the last reading's rc stays: a failing WaitVblank still shows in g_refresh_rc and the counters */
     return (uint64_t)((double)g_tsc_hz / fallback + 0.5);
 }
+/* PAUSE AND MAP MENUS (the Tuning page's Menus row: /data/ps5-fg/switches/menufps-60 or menufps-120; neither = OFF, the
+ * default). There the game draws no 3D frame: its upscaler is not called (mvview's g_mv_calls stands still) while its
+ * flips go on, and frame generation only shows the last frame again (fg_hook_flags: "a menu"). With the row on, a
+ * menu runs as UNLOCKED does - the game's frame step measured (live_step), no generated frames - at the row's rate,
+ * never faster than the screen; the first 3D frames put the mode back as it was (the step, the generated frames, the
+ * limiter, through the same live paths a Mode change takes). When it is a menu: menu_fps.h (host-tested). Loading
+ * screens draw no 3D frame either, and run at the row's rate too. The idea is ViceTuner's pause120. */
+#include "menu_fps.h"
+#define MENU_FPS_60 "/data/ps5-fg/switches/menufps-60"
+#define MENU_FPS_120 "/data/ps5-fg/switches/menufps-120"
+static bool g_menu_fast = false;
+static uint32_t g_menu_fps = 0;
+#if G6_MVVIEW
+static menu_fps_state g_menu_st = {};
+static uint64_t g_menu_mv = 0, g_menu_fl = 0, g_menu_enters = 0;
+#endif
+/* the limiter's period in a menu: the row's rate in whole vblanks, never shorter than the game's frame (a step this
+ * module could not measure - another mod's value, /data/ps5-fg/switches/nolivestep - keeps the game's own pace) */
+static uint64_t menu_fast_period(uint64_t vb)
+{
+    const double hz = vb ? (double)g_tsc_hz / (double)vb : 0.0;
+    return vb * menu_fps_vblanks(hz, g_menu_fps, game_vblanks(vb));
+}
+static uint64_t live_period(uint32_t gens, uint64_t vb);
+/* in a menu or not, from the counters since the last poll (poll_live_switches, before live_step) */
+static void menu_fps_poll(void)
+{
+#if G6_MVVIEW
+    const uint32_t fps = sw_on(MENU_FPS_120) ? 120u : sw_on(MENU_FPS_60) ? 60u : 0u;
+    const uint64_t mv = g_mv_calls, fl = __atomic_load_n(&g_flip_seq, __ATOMIC_ACQUIRE);
+    const uint64_t dmv = mv - g_menu_mv, dfl = fl - g_menu_fl;
+    g_menu_mv = mv, g_menu_fl = fl;
+    /* only with the upscaler hooked (g_mv_ready): without it g_mv_calls stands still, and every poll would look like a
+     * menu */
+    const bool on = fps && !g_stopped && g_mv_ready;
+    const bool fast = menu_fps_step(&g_menu_st, on, dmv, dfl);
+    const bool retime = fast != g_menu_fast || (fast && fps != g_menu_fps);
+    g_menu_fps = fps;
+    if (fast != g_menu_fast)
+    {
+        g_menu_fast = fast;
+        g_menu_enters += fast;
+        if (fast)
+            flog("/data/ps5-fg/logs/ps5-worker.txt",
+                 "live: a pause or map menu (no 3D frame for %d polls, %llu flips in the last) -> up to %u fps there, "
+                 "no generated frames (menu %llu)\n",
+                 MENU_STILL_POLLS, (unsigned long long)dfl, fps, (unsigned long long)g_menu_enters);
+        else
+            flog("/data/ps5-fg/logs/ps5-worker.txt", "live: %s -> the mode as it was\n",
+                 on ? "back in the game (3D frames again)" : "menus row OFF or frame generation stopped");
+    }
+    if (retime)
+        g_period_ticks = live_period(g_gens, g_vblank_ticks);
+#endif
+}
+
 /* the frame-rate lock at once. The frame-rate patches are applied at launch, so a Mode switched to 40 -> 120 during
  * play left a game launched in 30 -> 60 at its stock 30 (30 + 2 generated = an uneven 90 on a 120 Hz output) until the
  * next launch. Of "40 LOCK"'s six writes only the frame step matters with this module running: it is data (1/30 s as
@@ -1093,8 +1149,8 @@ static void live_step(void)
     if (sw_on("/data/ps5-fg/switches/nolivestep"))
         return;
     const int m = g_ival[IT_MODE];
-    const bool want = m == MODE_40_120 || m == MODE_60_120 || m == MODE_UNLOCKED;
-    const bool stock = m == MODE_30_60 || m == MODE_OFF;
+    const bool want = m == MODE_40_120 || m == MODE_60_120 || m == MODE_UNLOCKED || g_menu_fast;
+    const bool stock = (m == MODE_30_60 || m == MODE_OFF) && !g_menu_fast;
     const uint32_t cur = *GT_STEP;
     if (want && cur == GT_STEP_STOCK)
     {
@@ -1123,6 +1179,8 @@ static void live_step(void)
 /* the limiter's period as it runs now: 4 vblanks while 30 -> 60 is held on a 120 Hz output (g_hold2) */
 static uint64_t live_period(uint32_t gens, uint64_t vb)
 {
+    if (g_menu_fast)
+        return menu_fast_period(vb);
     return g_hold2 ? vb * 4u : period_for(gens, vb);
 }
 static void measure_refresh(int32_t handle)
@@ -1224,6 +1282,10 @@ static void poll_live_switches(void)
         want = 0;
     else if (sw_on("/data/ps5-fg/switches/gens1"))
         want = 1;
+    /* a pause or map menu (the Menus row): before the frame-rate lock, which follows it */
+    menu_fps_poll();
+    if (g_menu_fast)
+        want = 0;
     /* the frame-rate lock at once, and the game's frame rate read again (a change retimes the limiter) */
     live_step();
     {
@@ -1286,7 +1348,7 @@ static void poll_live_switches(void)
     const bool launch_patched = g_launch_mode == MODE_40_120 || g_launch_mode == MODE_60_120 || g_launch_mode == MODE_UNLOCKED;
     const bool step_known = g_game_step == GT_STEP_STOCK ||
                             (g_game_step == GT_STEP_PATCHED && (g_step_ours || launch_patched || g_mode_picked));
-    const bool hold = out120 && step_known && g_ival[IT_MODE] == MODE_30_60;
+    const bool hold = out120 && step_known && g_ival[IT_MODE] == MODE_30_60 && !g_menu_fast;
     if (hold)
         want = 1;
     if (hold != g_hold2)

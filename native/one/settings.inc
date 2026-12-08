@@ -77,6 +77,8 @@ static const struct {
     {ST_G_MODE, "sdr", "forces the SDR path (the 10-bit detector is skipped)"},
     {ST_G_MODE, "nosuspend", "driver speed switch: no suspend point after each submission step"},
     {ST_G_MODE, "nolivestep", "the frame-rate lock no longer follows a Mode changed during play"},
+    {ST_G_MODE, "menufps-60", "pause and map menus at 60 fps, no generated frames there (the Menus row, live)"},
+    {ST_G_MODE, "menufps-120", "pause and map menus at 120 fps (at most the screen's), no generated frames there"},
     /* m3b3/mvfg.inc, post_rcas.inc */
     {ST_G_PICTURE, "hudalways", "HUD boxes (minimap, compass) always on, the minimap's own panel shape"},
     {ST_G_PICTURE, "huddetect", "old opt-in, the default now: HUD boxes only while the minimap / compass is seen"},

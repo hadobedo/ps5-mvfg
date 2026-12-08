@@ -148,7 +148,8 @@ showing only the rows that apply now (a row that cannot change anything at the m
 - **Tuning:** HUD (`DETECT` / `ALWAYS` / `SOFT`), UI masks (`ON` / `OFF` / `SHOW`: exact masks from the game's own UI
   layer in SDR and HDR, found at run time), Scene changes (menus, pauses and camera cuts: `REAL` / `BLEND`),
   Character guard (MOTION in SDR, and LSFG), LSFG flow scale and LSFG in HDR (with LSFG), **Anti-Lag** (`OFF` / `ON`,
-  the pre-input pacer, `/data/ps5-fg/switches/antilag`, see `docs/fsr3.md`), and **Save as preset**.
+  the pre-input pacer, `/data/ps5-fg/switches/antilag`, see `docs/fsr3.md`), **Menus frame rate** (below), and **Save
+  as preset**.
 - **Upscaling:** Upscaler (`OFF` / `GAME TAA`; on a Pro with PSSR: `PSSR 35%` / `GAME TAA`), Output (`1440P` / `4K`),
   Render resolution (`1440P` / `1080P` / `720P`, from the launch render down), Texture detail (`OFF` / `AUTO`), Keep
   after restart (`OFF` / `ON`).
@@ -157,6 +158,17 @@ showing only the rows that apply now (a row that cannot change anything at the m
   launch), Skip intro logos, Dynamic weather, Field of view (`110 %` .. `140 %`: a wider third-person view, next
   launch), Auto-launch (`OFF`: the auto-launcher lets launches run without frame generation until it is started
   again), Your XML patches.
+
+**Menus frame rate** (Tuning; `/data/ps5-fg/switches/menufps-60` or `menufps-120`, none = `OFF`, the default; live).
+In a pause or map menu the game draws no 3D frame: its upscaler is not called (`g_mv_calls` stands still) while its
+flips go on, and frame generation only shows the last frame again. With the row on, the module treats a menu as
+`UNLOCKED`: it measures the game's frame step (`live_step`), generates no frames, and paces at the row's rate in whole
+vblanks (never faster than the screen, and never faster than the game's own frame when the step could not be
+measured). The first 3D frames put the mode back through the same live paths a Mode change takes (the step, the
+generated frames with a generator reset, the 30 → 60 hold, the limiter). It's checked at the twice-a-second switches poll:
+a menu after two polls in a row with flips and no 3D frame, back at the first poll with three. Loading screens draw no
+3D frame either and run at the row's rate too. The rule is `native/m3b3/menu_fps.h`, host test
+`bash native/m3b3/tests/run_menu_fps_test.sh`; the idea is ViceTuner's pause120.
 
 **Menu styles:** Triangle / Square step through 11 looks for the menu (CLASSIC, REFINED, TILES, NEON MAX, SUNSET,
 CYBER, CLEAN, LUXE, TERMINAL, AURORA, RACING); the footer names the one shown. Same rows, values and help in each; the

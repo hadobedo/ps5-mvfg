@@ -89,6 +89,8 @@ enum
     IT_PROGFX,   /* upscaling, a Pro (PSSR or, since V0.10 TEST 5I, GAME TAA): the base PS5's graphics preset (the default) or
                   * the Pro's own (/data/ps5-fg/switches/patch-ps5-preset-off: native/one/patches.inc leaves "ps5-preset" out,
                   * or the same 22 places of "ps5-preset-taa"; next launch) */
+    IT_MENUFPS,  /* tuning: the pause and map menus' frame rate (/data/ps5-fg/switches/menufps-60 | -120, at once;
+                  * loop_label_inline.inc menu_fps_poll) */
     IT_COUNT
 };
 /* the rows' values (a row's last name, past the ones a press steps through, is shown only: switches set by hand that
@@ -269,6 +271,8 @@ static const md_item MD_IT[IT_COUNT] = {
     {"▤", "Frame time graph", 2, {"OFF", "ON"},
      "The time between frames on screen, live, in the stats\noverlay’s place. A spike is a stutter. Applies at once."},
     {"◈", "Graphics", 2, {"PS5", "PS5 PRO"}, ""}, /* help: MD_PROGFX_HELP (md_page_set) */
+    {"◷", "Menus frame rate", 3, {"OFF", "60", "120"},
+     "Pause and map menus at 60 or 120 fps, no generated\nframes there; back to the mode in game. At once."},
 };
 /* the Graphics row (a Pro): [the value], with PSSR / with GAME TAA (V0.10 TEST 5I, owner: "we should also allow pro
  * graphics when on taa": the TAA patch without the PS5 preset's 22 places, native/one/patches.inc gp_pro_taa_skip) */
@@ -461,6 +465,7 @@ static void md_build_pages(const md_state &s)
      * works there (/data/ps5-fg/switches/graph). Eight rows at most here, as before the Game patches page took nine */
     if (n < 7)
         tuning[n++] = IT_GRAPH;
+    tuning[n++] = IT_MENUFPS; /* the ninth row at most (LSFG in HDR leaves the graph out) */
     tuning[n++] = IT_SAVE;
     md_page_set(0, MAIN, (int)(sizeof(MAIN) / sizeof(MAIN[0])), s);
     md_page_set(1, tuning, n, s);

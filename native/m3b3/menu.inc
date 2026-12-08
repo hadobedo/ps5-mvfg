@@ -1088,6 +1088,7 @@ static void menu_read_values(void)
     g_ival[IT_ULKEEP] = flag_on("upscale-keep") ? 1 : 0;
     g_ival[IT_TIMING] = flag_on("late") ? 1 : 0;
     g_ival[IT_GRAPH] = flag_on("graph") ? 1 : 0;
+    g_ival[IT_MENUFPS] = flag_on("menufps-120") ? 2 : flag_on("menufps-60") ? 1 : 0;
     g_ival[IT_OVERLAY] = (flag_on("stats") ? OVL_STATS : 0) | (flag_on("patch-fpscounter") ? OVL_GAME : 0);
     g_ival[IT_BLUR] = flag_on("patch-noblur") ? BLUR_OFF : BLUR_ON;
     g_ival[IT_SKIPINTRO] = flag_on("patch-skipintro") ? 1 : 0;
@@ -1199,6 +1200,8 @@ static void menu_write_switches(void)
     flag_set("late", g_ival[IT_TIMING] == 1);     /* live: early_poll reads /data/ps5-fg/switches/late */
     flag_set("stats", (g_ival[IT_OVERLAY] & OVL_STATS) != 0); /* at once (the menu thread follows the value) */
     flag_set("graph", g_ival[IT_GRAPH] == 1); /* at once, as stats (the flip-time sampler starts with it) */
+    flag_set("menufps-60", g_ival[IT_MENUFPS] == 1);  /* live: menu_fps_poll (loop_label_inline.inc) */
+    flag_set("menufps-120", g_ival[IT_MENUFPS] == 2);
     /* the game patches: the one payload applies them at the next launch (native/one/patches.inc). GPU memory and the
      * close game fix are no menu rows any more: GPU memory goes on by itself where it is needed, the close fix is on
      * unless /data/ps5-fg/switches/patch-closefix-off - the menu leaves both switches alone, and PSSR's */
