@@ -46,6 +46,8 @@
 #define RUN_LOG "/data/ps5-fg/logs/ps5-lsfg-run.txt"      /* the module's counters: "flips=N gen=N ..." on the first line */
 #define GUARD "/data/ps5-fg/switches/guard"            /* frame generation loaded, not yet seen running properly */
 #define AUTO_STOP "/data/ps5-fg/switches/auto-stop"     /* a newer launcher asks this one to exit */
+#define LFC_HANDSHAKE "/data/ps5-fg/state/lfc-handshake" /* this launcher's pid: ps5-vrr-unlock's LFC speaks the handshake */
+#define LFC_HOLD "/data/ps5-fg/state/measuring" /* the module's hold on LFC (m3b3/lfc_hold.inc) */
 #define ARMED_LOCK "/data/ps5-fg/state/armed.pid"   /* the payload that waits for the launch (ps5fg.c) */
 #define NOAUTO "/data/ps5-fg/switches/noauto"         /* the menu's Auto-launch OFF: launches run without frame generation */
 #define HEALTHY_GEN 300                       /* generated frames that count as "running properly" (5-10 s) */
@@ -340,6 +342,15 @@ int main(void) {
     raise_rights();
     (void)unlink(LOG_PATH);
     take_auto_lock();
+    {
+        /* ps5-vrr-unlock's LFC: with this, it stands down only while the module measures the refresh (lfc_hold.inc)
+         * instead of reading this log from the game's start until frame generation runs */
+        FILE *hs = fopen(LFC_HANDSHAKE, "w");
+        if (hs) {
+            fprintf(hs, "%d\n", (int)getpid());
+            fclose(hs);
+        }
+    }
     /* Auto-launch OFF lasts until the launcher is started again (sent, or the console's autoload): with frame generation
      * off the menu that switches it back is not reachable, so a new start is the way back */
     const int was_off = rmdir(NOAUTO) == 0 || unlink(NOAUTO) == 0; /* the menu writes a folder; a file works too */
@@ -435,6 +446,7 @@ int main(void) {
             nap(1);
         }
         logf_("cycle %u: the game started (pid %d)\n", cycle, (int)pid);
+        (void)rmdir(LFC_HOLD); /* a hold a crashed game left behind */
         int loaded = 0, healthy = 0, off = 0;
         while (find_game() == pid) {
             if (!loaded && file_has(LOADER_LOG, "module loader returned 0")) {
@@ -457,6 +469,7 @@ int main(void) {
             }
             nap(2);
         }
+        (void)rmdir(LFC_HOLD);
         logf_("cycle %u: the game closed (frame generation %s)\n", cycle,
               healthy ? (off ? "ran, generation switched off" : "ran")
               : loaded ? "loaded but never ran properly - the next launch runs without it"
