@@ -26,8 +26,8 @@
 #include "reg_shared.h"
 #include "fw_profiles.h"
 #include "proc_write.h"
+#include "gta_titles.h"
 
-#define TITLE_ID "PPSA38500"
 #define AUTHID_DEBUGGER UINT64_C(0x4800000000010003)
 #define VA_REG_STUB 0x8f678e0u
 #define VA_REG_GOT 0xa3eaa28u
@@ -115,17 +115,23 @@ static pid_t find_game(void) {
             break;
         app_info_t ai;
         memset(&ai, 0, sizeof(ai));
-        if (sceKernelGetAppInfo(ki->ki_pid, &ai) == 0 && strstr(ki->ki_comm, "eboot") != NULL)
-            for (size_t o = 0; o + 9 <= sizeof(ai); o++)
-                if (memcmp((const char *)&ai + o, TITLE_ID, 9) == 0)
-                    found = ki->ki_pid;
+        if (sceKernelGetAppInfo(ki->ki_pid, &ai) == 0 && strstr(ki->ki_comm, "eboot") != NULL) {
+            const char *t = gta_title_in(&ai, sizeof(ai));
+            if (t) {
+                found = ki->ki_pid;
+                static const char *said;
+                if (t != said) /* once per title: which one this copy is, for a report */
+                    out("the game is running under title ID %s (pid %d)\n", t, (int)ki->ki_pid);
+                said = t;
+            }
+        }
         p += ki->ki_structsize;
     }
     free(buf);
     return found;
 }
-/* While no PPSA38500 game is found: name what does run, once per title ID - a game under another title ID (another
- * region, a repack) or ours under another process name would otherwise be a silent wait. Read-only. */
+/* While no GTA VI game (gta_titles.h) is found: name what does run, once per title ID - a game under another title ID
+ * (another game, a repack) or ours under another process name would otherwise be a silent wait. Read-only. */
 static int looks_like_title_id(const char *s) {
     for (int k = 0; k < 4; k++)
         if (s[k] < 'A' || s[k] > 'Z')
@@ -168,7 +174,7 @@ static void report_other_games(void) {
             }
         }
         if (air == 0 && looks_like_title_id(ai.title_id)) {
-            const int ours = memcmp(ai.title_id, TITLE_ID, 9) == 0, eboot = strstr(ki->ki_comm, "eboot") != NULL;
+            const int ours = gta_title_at(ai.title_id) != NULL, eboot = strstr(ki->ki_comm, "eboot") != NULL;
             int known = 0;
             for (int k = 0; k < nseen; k++)
                 known |= memcmp(seen[k], ai.title_id, 9) == 0;
@@ -177,11 +183,11 @@ static void report_other_games(void) {
                     memcpy(seen[nseen], ai.title_id, 9);
                     seen[nseen++][9] = 0;
                     if (ours)
-                        out("%s is running as \"%.19s\" (pid %d), not as an eboot process: not recognised as the game\n",
-                            TITLE_ID, ki->ki_comm, (int)ki->ki_pid);
+                        out("%.9s is running as \"%.19s\" (pid %d), not as an eboot process: not recognised as the game\n",
+                            ai.title_id, ki->ki_comm, (int)ki->ki_pid);
                     else
-                        out("a game is running with title ID %.9s (pid %d), not %s: this build only knows %s, nothing "
-                            "is done to it\n", ai.title_id, (int)ki->ki_pid, TITLE_ID, TITLE_ID);
+                        out("a game is running with title ID %.9s (pid %d): this build only knows GTA VI (" GTA_TITLES_TEXT
+                            "), nothing is done to it\n", ai.title_id, (int)ki->ki_pid);
                 }
             }
         }

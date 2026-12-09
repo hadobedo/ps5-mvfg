@@ -1,8 +1,8 @@
 /* user_patches.inc (included by patches.inc) - the players' own patches, in the PS Patch System's XML format
  * (xml_patches.h), applied by this payload at launch together with the built-in ones, so the PS Patch System is not
  * needed for them either.
- *   Where:   /data/user/patches/xml_prospero/PPSA38500.xml (the PS Patch System's own file, so patches people already
- *            have show up) and every *.xml in /data/ps5-fg/patches/.
+ *   Where:   /data/user/patches/xml_prospero/<title ID>.xml for each of GTA VI's title IDs (the PS Patch System's
+ *            own file, so patches people already have show up) and every *.xml in /data/ps5-fg/patches/.
  *   Menu:    this payload lists every entry it found in /data/ps5-fg/logs/ps5-fg-xml-list.txt; the in-game menu's
  *            "Overlay & patches" > "Your XML patches" page shows that list and switches an entry on with
  *            /data/ps5-fg/switches/xml-<id> (applied at the next launch). The id is a hash of the entry's name and lines, so
@@ -18,11 +18,12 @@
 #include <dirent.h>
 
 #include "xml_patches.h"
+#include "../m2r/gta_titles.h"
 
 #define UP_APPVER "01.002.001" /* the build every address here is for (game_patches.h, fingerprint.h) */
 /* the paths: overridable for the host test (tests/user_patches_test.c) */
-#ifndef UP_PSP_XML
-#define UP_PSP_XML "/data/user/patches/xml_prospero/" TITLE_ID ".xml"
+#ifndef UP_PSP_DIR
+#define UP_PSP_DIR "/data/user/patches/xml_prospero/" /* + <title ID>.xml: the PS Patch System's file */
 #endif
 #ifndef UP_DIR
 #define UP_DIR "/data/ps5-fg/patches"
@@ -198,9 +199,11 @@ static void up_load_file(const char *path, const char *shown) {
         return;
     }
     b[got] = 0;
-    const int t = xp_title_ok(b, got, TITLE_ID);
+    int t = 0; /* 1: one of GTA VI's title IDs is in its TitleID list, -1: it has none, 0: only other games' */
+    for (int k = 0; k < GTA_NTITLES && t == 0; k++)
+        t = xp_title_ok(b, got, gta_title(k));
     if (t == 0) {
-        out("your patches: %s is for other games (no " TITLE_ID " in its TitleID list) - skipped\n", shown);
+        out("your patches: %s is for other games (no GTA VI title ID in its TitleID list) - skipped\n", shown);
         free(b);
         return;
     }
@@ -252,12 +255,17 @@ static void up_load_file(const char *path, const char *shown) {
 static int up_cmp(const void *a, const void *b) {
     return strcmp((const char *)a, (const char *)b);
 }
-/* the files, read once a launch: the PS Patch System's, then ours in name order */
+/* the files, read once a launch: the PS Patch System's (one per title ID that has one), then ours in name order */
 static void up_load(void) {
     for (int f = 0; f < up_nfiles; f++)
         free(up_files[f].buf);
     up_nfiles = up_n = up_want = 0;
-    up_load_file(UP_PSP_XML, "xml_prospero/" TITLE_ID ".xml");
+    for (int k = 0; k < GTA_NTITLES; k++) {
+        char path[sizeof(UP_PSP_DIR) + 16], shown[32];
+        snprintf(path, sizeof(path), "%s%s.xml", UP_PSP_DIR, gta_title(k));
+        snprintf(shown, sizeof(shown), "xml_prospero/%s.xml", gta_title(k));
+        up_load_file(path, shown);
+    }
     static char names[UP_MAX_FILES][64];
     int nn = 0;
     DIR *d = opendir(UP_DIR);
@@ -366,7 +374,7 @@ static int up_psp_padding_ranges(uint32_t *va, uint32_t *len, int cap, uint32_t 
     int m = 0;
     for (int k = 0; k < up_n && m < cap; k++) {
         const struct up_ent *u = &up_ents[k];
-        if (strcmp(up_files[u->file].name, "xml_prospero/" TITLE_ID ".xml") != 0 || u->e.bad ||
+        if (strncmp(up_files[u->file].name, "xml_prospero/", 13) != 0 || u->e.bad ||
             (u->e.appver[0] && strcmp(u->e.appver, UP_APPVER) != 0) ||
             (u->e.appelf[0] && strcasecmp(u->e.appelf, "eboot.bin") != 0))
             continue; /* not written to this build's eboot by the PS Patch System either */

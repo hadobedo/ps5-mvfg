@@ -114,7 +114,8 @@ is what the 13.00 backport writes. A base PS5 has no PSSR.
 ## Patches
 
 **Your own XML patches** (the menu's **Game patches** > **Your XML patches**): patches in the PS Patch System's XML
-format, from its own file `/data/user/patches/xml_prospero/PPSA38500.xml` and from every `*.xml` in
+format, from its own files `/data/user/patches/xml_prospero/<title ID>.xml` (PPSA38500, PPSA01547 and PPSA29660, the
+three title IDs of the game) and from every `*.xml` in
 `/data/ps5-fg/patches/`. At each launch the payload lists what it found in `/data/ps5-fg/logs/ps5-fg-xml-list.txt`; the page shows
 that list, and an entry switched on (`/data/ps5-fg/switches/xml-<id>`; the id is a hash of its name and lines, so an edited
 entry starts off again) is applied at the next launch, in the same stop as the built-in patches. An XML line carries

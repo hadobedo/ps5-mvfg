@@ -30,11 +30,11 @@ static void out(const char *fmt, ...) {
     if (strlen(g_out) + strlen(line) < sizeof(g_out))
         strcat(g_out, line);
 }
-static char g_case[96], g_fg[112], g_logs[112], g_xmldir[112], g_psp[128];
+static char g_case[96], g_fg[112], g_logs[112], g_xmldir[112], g_pspdir[112], g_psp[128];
 #define RP_DIR g_fg
 #define RP_LOGS g_logs
 #define RP_XML_DIR g_xmldir
-#define RP_PSP_XML g_psp
+#define RP_PSP_DIR g_pspdir /* g_psp: its PPSA01547.xml */
 #include "../report.inc"
 
 static int g_fail;
@@ -96,7 +96,8 @@ static void start_case(const char *top, const char *name, int no_logs) {
     snprintf(g_logs, sizeof(g_logs), "%s/logs", g_case);
     snprintf(g_fg, sizeof(g_fg), "%s/fg", g_case);
     snprintf(g_xmldir, sizeof(g_xmldir), "%s/xml", g_case);
-    snprintf(g_psp, sizeof(g_psp), "%s/PPSA00000.xml", g_case);
+    snprintf(g_pspdir, sizeof(g_pspdir), "%s/", g_case);
+    snprintf(g_psp, sizeof(g_psp), "%s/PPSA01547.xml", g_case);
     mkdir(g_case, 0777);
     if (!no_logs)
         mkdir(g_logs, 0777);
@@ -159,7 +160,7 @@ static void test_basic(const char *top) {
         CHECK(strstr(t, "written: 20") && strstr(t, "UTC"), "basic: the date");
         CHECK(strstr(t, "build: test build\nfirmware: 11.60"), "basic: the caller's lines");
         CHECK(strstr(t, "switches on: mvfg patch-noblur\n"), "basic: the switches in one line");
-        CHECK(strstr(t, "your XML patch files: xml_prospero/PPSA00000.xml (16 bytes), ps5-fg-patches/mine.xml (9 bytes)\n"),
+        CHECK(strstr(t, "your XML patch files: xml_prospero/PPSA01547.xml (16 bytes), ps5-fg-patches/mine.xml (9 bytes)\n"),
               "basic: the XML patch files");
         CHECK(strstr(t, "  logs/ps5-worker.txt, ") && strstr(t, "  settings.txt, 23, 20"), "basic: sizes and times");
         CHECK(strstr(t, "  big.txt, 2097153 bytes: larger than 2 MiB\n"), "basic: the file left out is named");

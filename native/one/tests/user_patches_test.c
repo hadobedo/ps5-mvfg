@@ -15,7 +15,6 @@
 #include <unistd.h>
 
 /* what ps5fg.c gives user_patches.inc */
-#define TITLE_ID "PPSA38500"
 #define VA_EBOOT_END 0xe7c8000u
 #define VA_APPLY_SLOT (0xa34c4e0u + 13u * 8u)
 #define VA_APPLY_SLOT_PSSR (0xa34c440u + 13u * 8u)
@@ -58,10 +57,10 @@ static int wr(pid_t pid, uintptr_t addr, const void *src, size_t n) {
 }
 
 #define UP_HOST_TEST 1
-static char g_dir[256], g_psp[300], g_ours[300], g_list[300], g_flag[300], g_allow[300], g_allow_res[300];
+static char g_dir[256], g_pspdir[300], g_psp[300], g_ours[300], g_list[300], g_flag[300], g_allow[300], g_allow_res[300];
 #define UP_ALLOW_WEATHER g_allow
 #define UP_ALLOW_RES g_allow_res
-#define UP_PSP_XML g_psp
+#define UP_PSP_DIR g_pspdir /* g_psp: its PPSA38500.xml */
 #define UP_DIR g_ours
 #define UP_LIST g_list
 #define UP_FLAG_PREFIX g_flag
@@ -318,6 +317,7 @@ static void test_apply(const char *repo_xml) {
         CHECK(0, "mkdtemp");
         return;
     }
+    snprintf(g_pspdir, sizeof(g_pspdir), "%s/", g_dir);
     snprintf(g_psp, sizeof(g_psp), "%s/PPSA38500.xml", g_dir);
     snprintf(g_ours, sizeof(g_ours), "%s/patches", g_dir);
     snprintf(g_list, sizeof(g_list), "%s/list.txt", g_dir);
@@ -554,6 +554,7 @@ static void test_psp_padding(void) {
         CHECK(0, "mkdtemp");
         return;
     }
+    snprintf(g_pspdir, sizeof(g_pspdir), "%s/", g_dir);
     snprintf(g_psp, sizeof(g_psp), "%s/PPSA38500.xml", g_dir);
     snprintf(g_ours, sizeof(g_ours), "%s/patches", g_dir);
     snprintf(g_list, sizeof(g_list), "%s/list.txt", g_dir);
@@ -593,12 +594,60 @@ static void test_psp_padding(void) {
     printf("PS Patch System padding lines done\n");
 }
 
+/* GTA VI's other title IDs (gta_titles.h): the PS Patch System's file under each one is read, a file whose TitleID
+ * list has only another of them is accepted, one for another game is not, and the padding lines of every title's
+ * PS Patch System file count */
+static void test_other_titles(void) {
+    snprintf(g_dir, sizeof(g_dir), "/tmp/up-titles-XXXXXX");
+    if (!mkdtemp(g_dir)) {
+        CHECK(0, "mkdtemp");
+        return;
+    }
+    snprintf(g_pspdir, sizeof(g_pspdir), "%s/", g_dir);
+    snprintf(g_ours, sizeof(g_ours), "%s/patches", g_dir);
+    snprintf(g_list, sizeof(g_list), "%s/list.txt", g_dir);
+    snprintf(g_flag, sizeof(g_flag), "%s/xml-", g_dir);
+    snprintf(g_allow, sizeof(g_allow), "%s/allow-weather-fix", g_dir);
+    mkdir(g_ours, 0777);
+#define PE(name, addr)                                                                                                  \
+    "<Metadata Name=\"" name "\" AppVer=\"01.002.001\"><PatchList><Line Type=\"bytes\" Address=\"" addr               \
+    "\" Value=\"cc\"/></PatchList></Metadata>\n"
+    char p[400];
+    snprintf(p, sizeof(p), "%s/PPSA29660.xml", g_dir);
+    put(p, "<Patch><TitleID><ID>PPSA29660</ID></TitleID>\n" PE("PS file of PPSA29660", "0x0936b500") "</Patch>\n");
+    snprintf(p, sizeof(p), "%s/PPSA01547.xml", g_dir);
+    put(p, "<Patch><TitleID><ID>PPSA01547</ID></TitleID>\n" PE("PS file of PPSA01547", "0x00500000") "</Patch>\n");
+    snprintf(p, sizeof(p), "%s/a-01547.xml", g_ours);
+    put(p, "<Patch><TitleID><ID>PPSA01547</ID></TitleID>\n" PE("Ours for PPSA01547", "0x00500010") "</Patch>\n");
+    snprintf(p, sizeof(p), "%s/b-other.xml", g_ours);
+    put(p, "<Patch><TitleID><ID>PPSA00001</ID></TitleID>\n" PE("Another game", "0x00500020") "</Patch>\n");
+#undef PE
+    g_out[0] = 0;
+    up_load();
+    CHECK(up_nfiles == 3 && up_n == 3, "files %d entries %d (3 and 3 expected)", up_nfiles, up_n);
+    CHECK(find("PS file of PPSA29660") && find("PS file of PPSA01547") && find("Ours for PPSA01547") &&
+              !find("Another game"),
+          "the entries of GTA VI's three title IDs, not another game's");
+    CHECK(strstr(g_out, "xml_prospero/PPSA01547.xml: 1 entry") && strstr(g_out, "xml_prospero/PPSA29660.xml: 1 entry"),
+          "the PS Patch System's files are named by their title ID");
+    CHECK(strstr(g_out, "b-other.xml is for other games (no GTA VI title ID"), "another game's file is skipped");
+    uint32_t va[4], len[4];
+    const int n = up_psp_padding_ranges(va, len, 4, 0x8f69300u, 0x8f6c000u);
+    CHECK(n == 1 && va[0] == 0x8f6b500u && len[0] == 1, "the PPSA29660 file's padding line (%d lines)", n);
+    char cmd[400];
+    snprintf(cmd, sizeof(cmd), "rm -rf '%s'", g_dir);
+    if (system(cmd) != 0)
+        printf("note: could not remove %s\n", g_dir);
+    printf("other title IDs done\n");
+}
+
 int main(int argc, char **argv) {
     const char *repo_xml = argc > 1 ? argv[1] : "patches/PPSA38500.xml";
     test_repo_xml(repo_xml);
     test_edges();
     test_apply(repo_xml);
     test_psp_padding();
+    test_other_titles();
     printf("%s (%d failure%s)\n", g_fail ? "FAIL" : "PASS", g_fail, g_fail == 1 ? "" : "s");
     return g_fail ? 1 : 0;
 }

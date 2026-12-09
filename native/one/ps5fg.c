@@ -41,12 +41,12 @@
 #include "reg_shared.h"
 #include "alloc_shared.h"
 #include "proc_write.h"
+#include "gta_titles.h"
 
 int m2inj_main(void);
 extern int m2inj_wait_launch_s; /* m2inj.c: seconds to wait for the launch, < 0 = no limit */
 int m3b3c_main(void);
 
-#define TITLE_ID "PPSA38500"
 #define AUTHID_DEBUGGER UINT64_C(0x4800000000010003)
 /* v0.7: frame generation's data in one of two layouts (m2r/reg_shared.h): main's, or the .bss slice below VI-Patch's
  * state when another code mod is installed. cave.inc decides once a game process (one_layout), before any write. */
@@ -272,10 +272,9 @@ static pid_t find_game(void) {
             break;
         app_info_t ai;
         memset(&ai, 0, sizeof(ai));
-        if (sceKernelGetAppInfo(ki->ki_pid, &ai) == 0 && strstr(ki->ki_comm, "eboot") != NULL)
-            for (size_t o = 0; o + 9 <= sizeof(ai); o++)
-                if (memcmp((const char *)&ai + o, TITLE_ID, 9) == 0)
-                    found = ki->ki_pid;
+        if (sceKernelGetAppInfo(ki->ki_pid, &ai) == 0 && strstr(ki->ki_comm, "eboot") != NULL &&
+            gta_title_in(&ai, sizeof(ai)))
+            found = ki->ki_pid;
         p += ki->ki_structsize;
     }
     free(buf);
@@ -639,10 +638,10 @@ static void one_report(int model, int64_t dms_mib, uint32_t fw) {
     static char on[2048];
     snprintf(head, sizeof(head),
              "build: ps5-fg one payload (" ONE_NAME ")\n"
-             "made for: " TITLE_ID " version " UP_APPVER ", code fingerprint %016lx\n"
+             "made for: " GTA_TITLES_TEXT " version " UP_APPVER ", code fingerprint %016lx\n"
              "firmware: %x.%02x (%#x)\n"
              "console: %s (direct memory %lld MiB)\n"
-             "game: " TITLE_ID "; the version of your copy is checked when it launches - see the \"game check\" lines of the "
+             "game: " GTA_TITLES_TEXT "; the version of your copy is checked when it launches - see the \"game check\" lines of the "
              "loader log\n",
              (unsigned long)FP_HASH, (fw >> 24) & 0xff, (fw >> 16) & 0xff, fw,
              model == GP_MODEL_PRO ? "PS5 Pro" : model == GP_MODEL_BASE ? "base PS5" : "not known", (long long)dms_mib);

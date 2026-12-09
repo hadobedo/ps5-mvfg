@@ -36,7 +36,8 @@
 #include <ps5/kernel.h>
 #include <ps5/klog.h>
 
-#define TITLE_ID "PPSA38500"
+#include "../m2r/gta_titles.h"
+
 #define AUTHID_DEBUGGER UINT64_C(0x4800000000010003)
 #define LOG_PATH "/data/ps5-fg/logs/ps5-fg-auto.txt"
 #define AUTO_LOCK "/data/ps5-fg/state/auto.pid"
@@ -113,7 +114,7 @@ static void raise_rights(void) {
     }
 }
 
-/* the game's eboot process (title PPSA38500), or 0 */
+/* the game's eboot process (any GTA VI title ID, ../m2r/gta_titles.h), or 0 */
 static pid_t find_game(void) {
     int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_PROC, 0};
     size_t len = 0;
@@ -133,10 +134,9 @@ static pid_t find_game(void) {
         app_info_t ai;
         memset(&ai, 0, sizeof(ai));
         /* as native/one/ps5fg.c: the title ID's offset in the app-info record is not fixed, so search all of it */
-        if (sceKernelGetAppInfo(ki->ki_pid, &ai) == 0 && strstr(ki->ki_comm, "eboot") != NULL)
-            for (size_t o = 0; o + 9 <= sizeof(ai); o++)
-                if (memcmp((const char *)&ai + o, TITLE_ID, 9) == 0)
-                    found = ki->ki_pid;
+        if (sceKernelGetAppInfo(ki->ki_pid, &ai) == 0 && strstr(ki->ki_comm, "eboot") != NULL &&
+            gta_title_in(&ai, sizeof(ai)))
+            found = ki->ki_pid;
         p += ki->ki_structsize;
     }
     free(buf);

@@ -15,9 +15,11 @@
  * Nothing here may stop the launch: every failure is one line in the loader log and the bundle is left out. The new
  * zip is written to a .tmp name first, so a failure half way leaves the last good bundle where it was.
  *
- * RP_DIR, RP_LOGS, RP_XML_DIR and RP_PSP_XML exist for the host test (tests/report_test.c). */
+ * RP_DIR, RP_LOGS, RP_XML_DIR and RP_PSP_DIR exist for the host test (tests/report_test.c). */
 #include <dirent.h>
 #include <strings.h>
+
+#include "../m2r/gta_titles.h"
 
 #ifndef RP_DIR
 #define RP_DIR "/data/ps5-fg"
@@ -28,8 +30,8 @@
 #ifndef RP_XML_DIR
 #define RP_XML_DIR "/data/ps5-fg/patches" /* the players' XML patch files (user_patches.inc) */
 #endif
-#ifndef RP_PSP_XML
-#define RP_PSP_XML "/data/user/patches/xml_prospero/" TITLE_ID ".xml" /* the PS Patch System's file */
+#ifndef RP_PSP_DIR
+#define RP_PSP_DIR "/data/user/patches/xml_prospero/" /* + <title ID>.xml: the PS Patch System's file */
 #endif
 #define RP_MAX_FILES 64             /* in the zip, report.txt and settings.txt included */
 #define RP_MAX_FILE (2u << 20)      /* one file */
@@ -298,10 +300,13 @@ static void rp_list_xml(void) {
     struct stat st;
     int n = 0;
     rp_add("your XML patch files:");
-    if (stat(RP_PSP_XML, &st) == 0 && S_ISREG(st.st_mode)) {
-        const char *base = strrchr(RP_PSP_XML, '/');
-        rp_add(" xml_prospero/%s (%lu bytes)", base ? base + 1 : RP_PSP_XML, (unsigned long)st.st_size);
-        n++;
+    for (int k = 0; k < GTA_NTITLES; k++) {
+        char path[sizeof(RP_PSP_DIR) + 16];
+        snprintf(path, sizeof(path), "%s%s.xml", RP_PSP_DIR, gta_title(k));
+        if (stat(path, &st) == 0 && S_ISREG(st.st_mode)) {
+            rp_add("%s xml_prospero/%s.xml (%lu bytes)", n ? "," : "", gta_title(k), (unsigned long)st.st_size);
+            n++;
+        }
     }
     static char names[16][64];
     int nn = 0;

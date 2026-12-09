@@ -43,8 +43,8 @@
 #include "reg_shared.h"
 #include "fw_profiles.h"
 #include "../one/fingerprint.h"
+#include "gta_titles.h"
 
-#define TITLE_ID "PPSA38500"
 #define AUTHID_DEBUGGER UINT64_C(0x4800000000010003)
 #define VA_REG_STUB 0x8f678e0u /* m2inj.c */
 #define VA_REG_GOT 0xa3eaa28u
@@ -148,10 +148,9 @@ static pid_t find_game(void) {
             break;
         app_info_t ai;
         memset(&ai, 0, sizeof(ai));
-        if (sceKernelGetAppInfo(ki->ki_pid, &ai) == 0 && strstr(ki->ki_comm, "eboot") != NULL)
-            for (size_t o = 0; o + 9 <= sizeof(ai); o++)
-                if (memcmp((const char *)&ai + o, TITLE_ID, 9) == 0)
-                    found = ki->ki_pid;
+        if (sceKernelGetAppInfo(ki->ki_pid, &ai) == 0 && strstr(ki->ki_comm, "eboot") != NULL &&
+            gta_title_in(&ai, sizeof(ai)))
+            found = ki->ki_pid;
         p += ki->ki_structsize;
     }
     free(buf);
