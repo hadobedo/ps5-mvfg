@@ -70,6 +70,9 @@ int m3b3c_main(void);
 #ifndef ONE_60
 #define ONE_60 0 /* build.sh VARIANT=60: the 30->60 Lossless Scaling module (m3b3c.elf 9ee710a7) */
 #endif
+#ifndef ONE_LSFG_OPTIONAL
+#define ONE_LSFG_OPTIONAL 0 /* build.sh LSFG_OPTIONAL=1: a module whose LSFG runs only with a valid Lossless.dll (else motion vectors only) */
+#endif
 #ifndef ONE_TESTER
 #define ONE_TESTER 0 /* build.sh TESTER=1: no Lossless.dll inside (the player brings their own) */
 #endif
@@ -84,7 +87,11 @@ int m3b3c_main(void);
 #if ONE_60
 #define ONE_NAME_V "30->60, Lossless Scaling (the module of m3b3c.elf 9ee710a7)"
 #else
+#if ONE_LSFG_OPTIONAL
+#define ONE_NAME_V "40->120, motion-vector frame generation (Lossless.dll optional: LSFG with it)"
+#else
 #define ONE_NAME_V "40->120, motion-vector frame generation"
+#endif
 #endif
 #if ONE_TESTER
 #define ONE_NAME_T ONE_NAME_V ", tester build"
@@ -670,8 +677,10 @@ int main(void) {
         one_report(model, mib, fw); /* report.zip: after the settings file, and after the last loader log was kept aside */
     }
     report_switches();
-#if ONE_TESTER
-    if (!tester_dll_ok()) {
+#if ONE_TESTER && ONE_LSFG_OPTIONAL
+    (void)tester_dll_ok(1); /* only says whether LSFG will be available: the module checks again and decides */
+#elif ONE_TESTER
+    if (!tester_dll_ok(0)) {
         out("ps5-fg: done\n");
         return 1;
     }

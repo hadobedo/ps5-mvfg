@@ -4,13 +4,13 @@
 set -euo pipefail
 export PS5_PAYLOAD_SDK=${PS5_PAYLOAD_SDK:-$HOME/ps5sx2-build/deps/sdk285}
 SDK=$PS5_PAYLOAD_SDK
-NAT=${NAT:-$HOME/ps2wt/leave192/ps5/proto/native}
-HERE_ORBIS=${HERE_ORBIS:-$HOME/ps2wt/leave192/ps5/coreorbis}
+NAT=${NAT:-${PS5SX2_NATIVE:-$HOME/ps2wt/leave192/ps5/proto/native}}
+HERE_ORBIS=${HERE_ORBIS:-${PS5SX2_COREORBIS:-$HOME/ps2wt/leave192/ps5/coreorbis}}
 CC="$NAT/tooling/prospero-clang18"
 LLD=${LLD:-ld.lld-18}
 OBJCOPY=${OBJCOPY:-llvm-objcopy-18}
 AR=${AR:-llvm-ar-18}
-TOOL=${TOOL:-/tmp/g6mod/ps5-native-tool}
+TOOL="${TOOL:-${G6_STAGE:-/tmp}/g6mod/ps5-native-tool}"
 # the driver archives: the owner's locally built drv-203 if present, else the repo's vendored copy (driver/prebuilt).
 # Override VK to point at your own build. (BUILD.md)
 VK_REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)/driver/prebuilt"
@@ -18,10 +18,10 @@ if [ -z "${VK:-}" ]; then
   if [ -d "$HOME/drv-203/ps5vk-133r57b-dbg/lib" ]; then VK="$HOME/drv-203/ps5vk-133r57b-dbg"; else VK="$VK_REPO"; fi
 fi
 VULKAN_INC=${VULKAN_INC:-$HOME/build-328/3rdparty/vulkan/include}
-LSFG_DIR=/tmp/lsfg-src
-HERE="/tmp"
-MAP="/tmp/g6-module.map"
-O=/tmp/g6mod/lsfg; rm -rf "$O"; mkdir -p "$O"
+LSFG_DIR="${G6_STAGE:-/tmp}/lsfg-src"
+HERE="${G6_STAGE:-/tmp}"
+MAP="${G6_STAGE:-/tmp}/g6-module.map"
+O="${G6_STAGE:-/tmp}/g6mod/lsfg"; rm -rf "$O"; mkdir -p "$O"
 
 CFLAGS="-std=c++20 -O2 -march=znver2 -msse4.1 -mavx2 -mno-vzeroupper -fno-exceptions -fPIC -fvisibility=hidden \
   -ffunction-sections -fdata-sections -DORBIS_VULKAN -I$VULKAN_INC -I$LSFG_DIR -I$HERE/vkloader"

@@ -296,6 +296,14 @@ static const char *const MD_GEN_HELP[3] = {
     "The game’s own motion vectors: the sharpest picture.\nThe character guard (Tuning) keeps the player clean.",
     "Lossless Scaling’s frame generation: the cleanest HUD\nand menus. Its flow scale (Tuning) sets its cost.",
     "AMD FidelityFX FSR 3.1 frame generation: sharp, and\nnative in HDR."};
+/* the Generator row's help when LSFG cannot run (G6_LSFG_OPTIONAL), by its reason (lsfg_test.cpp g_lsfg_why_code);
+ * the log's "lsfg: UNAVAILABLE" line in ps5-worker.txt has the details */
+static const char *const MD_GEN_NOLSFG_HELP[5] = {
+    "LSFG is unavailable this run: see \"lsfg:\" in\nps5-worker.txt for why.",
+    "LSFG needs your own Lossless.dll (Lossless Scaling\n3.2.2.0) in /data/ps5-lsfg. Relaunch the game after.",
+    "LSFG is off: the Lossless.dll in /data/ps5-lsfg is\nnot Lossless Scaling 3.2.2.0's. Use that version.",
+    "LSFG is off: the Lossless.dll in /data/ps5-lsfg\ncould not be read. Copy it again, then relaunch.",
+    "LSFG is off: it could not start this run (its memory,\nmost likely). Details in ps5-lsfg-err.txt."};
 static const char *const MD_HUD_HELP[4] = {
     "The minimap and HUD from the real frame while they\nare seen, their rectangles kept sharp.",
     "The minimap and HUD boxes always from the real frame.\nBest in HDR, where seeing them is harder.",
@@ -338,6 +346,8 @@ struct md_state
     bool pro_pnat;   /* this launch runs PSSR at the game's own size (/data/ps5-fg/switches/patch-pssr-35-off; TEST 5I) */
     /* when set (menu.inc, with what runs now): the Upscaler and Render rows' help, the greyed Output row's help */
     const char *ups_help = nullptr, *render_help = nullptr, *out_off_help = nullptr;
+    bool lsfg = true; /* LSFG can run: false shows its Generator values as N/A (the pad skips them) */
+    int lsfg_why = 0; /* !lsfg: why (MD_GEN_NOLSFG_HELP) */
 };
 /* pages 0-2 and 4: the rows that apply now (md_build_pages), with the item each one is (page 3 is built in menu.inc) */
 static md_item g_md_rows[MD_PAGES][MD_MAX_ITEMS];
@@ -365,7 +375,14 @@ static void md_page_set(int page, const int *ids, int n, const md_state &s)
         else if (id == IT_MODE)
             it.help = MD_MODE_HELP[v >= 0 && v <= MODE_OTHER ? v : 0];
         else if (id == IT_GEN)
+        {
             it.help = MD_GEN_HELP[v >= 0 && v <= GEN_FSR3 ? v : 0];
+            if (!s.lsfg)
+            {
+                it.vals[GEN_LSFG] = "N/A";
+                it.help = MD_GEN_NOLSFG_HELP[s.lsfg_why >= 0 && s.lsfg_why <= 4 ? s.lsfg_why : 0];
+            }
+        }
         else if (id == IT_HUD)
             it.help = MD_HUD_HELP[v >= 0 && v <= HUD_OTHER ? v : 0];
         else if (id == IT_SAVE)

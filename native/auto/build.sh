@@ -21,7 +21,7 @@ if [ -z "${OUT:-}" ]; then
   if [ "$base" = ps5-fg ]; then OUT=ps5-fg-auto.elf; else OUT="${base/ps5-fg/ps5-fg-auto}.elf"; fi
 fi
 # .incbin takes the path inside a string literal: use a copy at a path without spaces
-B=/tmp/ps5-fg-auto; mkdir -p "$B"; cp "$PAYLOAD" "$B/payload.elf"
+B="${G6_STAGE:-/tmp}/ps5-fg-auto"; mkdir -p "$B"; cp "$PAYLOAD" "$B/payload.elf"
 rm -f "$HERE/$OUT"
 "$SDK/bin/prospero-clang" -Wall -Wextra -Werror -O2 -DPAYLOAD_ELF="\"$B/payload.elf\"" -o "$HERE/$OUT" \
   "$HERE/ps5fg_auto.c" 2>&1 | grep -v 'no version information' || true

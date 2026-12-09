@@ -9,6 +9,8 @@ in lsfg::g_bind_frames / g_bind_outputs before Backend::Create):
     output flush). Input(count) and target count & 1 are the same pair by construction.
 Unset slots keep the old images (VMA, host-visible), so the module can fall back.
 Run AFTER patch_lsfg_host.py and patch_lsfg_output_tiled.py on the /tmp work copy."""
+import os as _os_stage
+STAGE = (_os_stage.environ.get("G6_STAGE") or "/tmp")  # where setup.sh stages the build inputs
 import sys
 
 
@@ -23,7 +25,7 @@ def patch(path, subs):
     print(f"patched {path} ({len(subs)} edits)")
 
 
-S = "/tmp/lsfg-src/"
+S = STAGE + "/lsfg-src/"
 
 patch(S + "lsfg_vk.h", [
     ("Image CreateHostImage(const Device& device, const VkImageCreateInfo& info, void** mapped);",

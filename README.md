@@ -174,7 +174,7 @@ toolchain, the Vulkan headers, and your own `Lossless.dll`, which the build read
 **How it works in detail**, what is tied to the game and the firmware, and every switch behind the menu:
 **[docs/technical.md](docs/technical.md)**. FSR3: [docs/fsr3.md](docs/fsr3.md).
 
-Not included: `Lossless.dll` (each player needs their own copy), builds, frame captures.
+Not included: `Lossless.dll` (only the LSFG generator needs it; each player brings their own copy), builds, frame captures.
 
 ## Contributors
 
