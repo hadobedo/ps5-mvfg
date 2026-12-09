@@ -2167,12 +2167,12 @@ static void menu_install(void)
     {
         g_menu_orig_pad = cur;
         const uint64_t page = MENU_PAD_GOT & ~0x3fffull;
-        if (mprotect((void *)(uintptr_t)page, 0x4000, 0x3) != 0)
+        if (got_mprotect((void *)(uintptr_t)page, 0x4000, 0x3) != 0)
             g_menu_hook_rc = 2;
         else
         {
             *(volatile uint64_t *)(uintptr_t)MENU_PAD_GOT = (uint64_t)(uintptr_t)&menu_pad_hook;
-            mprotect((void *)(uintptr_t)page, 0x4000, 0x1);
+            got_mprotect((void *)(uintptr_t)page, 0x4000, 0x1);
             g_menu_hook_rc = 0;
         }
     }

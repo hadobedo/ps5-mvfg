@@ -237,14 +237,14 @@ static bool mv_install_hook(void)
         return false;
     g_mv_orig = cur;
     const uint64_t page = slot & ~0x3fffull;
-    if (mprotect((void *)(uintptr_t)page, 0x4000, 0x3 /* PROT_READ|PROT_WRITE */) != 0)
+    if (got_mprotect((void *)(uintptr_t)page, 0x4000, 0x3 /* PROT_READ|PROT_WRITE */) != 0)
     {
         flog("/data/ps5-fg/logs/ps5-worker.txt", "mvview: mprotect refused the vtable page\n");
         return false;
     }
     *(volatile uint64_t *)(uintptr_t)slot = (uint64_t)(uintptr_t)&mv_apply_hook;
     g_mv_pssr = is_pssr;
-    const int back = mprotect((void *)(uintptr_t)page, 0x4000, 0x1 /* PROT_READ: RELRO back */);
+    const int back = got_mprotect((void *)(uintptr_t)page, 0x4000, 0x1 /* PROT_READ: RELRO back */);
     flog("/data/ps5-fg/logs/ps5-worker.txt", "mvview: %s apply hooked (slot now %#llx; RELRO back rc %d)\n",
          is_pssr ? "PSSR" : "fallback", (unsigned long long)*(volatile uint64_t *)(uintptr_t)slot, back);
     return true;

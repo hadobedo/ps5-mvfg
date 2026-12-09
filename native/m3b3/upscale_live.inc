@@ -230,13 +230,13 @@ static bool ul_vt_write(uint64_t expect, uint64_t ptr)
         return false;
     }
     const uint64_t page = UL_SLOT10 & ~0x3fffull;
-    if (mprotect((void *)(uintptr_t)page, 0x4000, 0x3) != 0)
+    if (got_mprotect((void *)(uintptr_t)page, 0x4000, 0x3) != 0)
     {
         flog(UL_LOG, "upscale: mprotect refused the vtable page: slot 10 left as it is\n");
         return false;
     }
     *(volatile uint64_t *)(uintptr_t)UL_SLOT10 = ptr;
-    const int back = mprotect((void *)(uintptr_t)page, 0x4000, 0x1);
+    const int back = got_mprotect((void *)(uintptr_t)page, 0x4000, 0x1);
     if (back != 0)
         flog(UL_LOG, "upscale: the vtable page back to read-only: rc %d\n", back);
     return true;

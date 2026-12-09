@@ -243,6 +243,30 @@ extern "C" int32_t sceVideoOutSubmitFlip(int32_t handle, int32_t bufferIndex, in
 extern "C" int32_t sceVideoOutSetFlipRate(int32_t handle, int32_t rate);
 extern "C" void ps5vk_flush_cpu_cache(const void *address, size_t bytes); /* linked into the module */
 extern "C" int mprotect(void *addr, size_t len, int prot);                /* the rtld's own tool for this page */
+/* One lock for every "page writable -> write a slot -> page read-only" in the game's GOT and vtables.
+ * The menu's pad hook, the early snapshot's PSSR hooks, SetFlip / SubmitDcb, mvview and slot 10 run on different
+ * threads, and some of their slots share one 16 KiB page: scePadReadState (MENU_PAD_GOT) and the PSSR library's two
+ * slots (ES_GOT_SIZE / ES_GOT_WRITE) are all on page 0xa7e8000. Unlocked, one thread can put the page back to
+ * read-only while another is still writing. Seen on a PS5 Pro 13.60 (V0.9, Mode OFF): the game died with SIGSEGV
+ * (access error) at 0xa7eb368, ES_GOT_WRITE, right after "antilag: ON", before "early snapshot: hooked".
+ * got_mprotect takes the lock with the writable call and drops it with the read-only one, or when the writable call
+ * fails. Every site pairs the two, and none nests another. */
+static volatile int g_got_lock = 0;
+static int got_mprotect(void *addr, size_t len, int prot)
+{
+    if (prot & 0x2)
+    {
+        while (__atomic_exchange_n(&g_got_lock, 1, __ATOMIC_ACQUIRE))
+            __builtin_ia32_pause();
+        const int r = mprotect(addr, len, prot);
+        if (r != 0)
+            __atomic_store_n(&g_got_lock, 0, __ATOMIC_RELEASE);
+        return r;
+    }
+    const int r = mprotect(addr, len, prot);
+    __atomic_store_n(&g_got_lock, 0, __ATOMIC_RELEASE);
+    return r;
+}
 extern "C" int setenv(const char *name, const char *value, int overwrite); /* the game's environ is ours to extend */
 
 /* the m2r reghook's resident struct, read in-process: the REAL header (native/m2r/reg_shared.h, staged
@@ -370,7 +394,7 @@ static uint64_t dcbp_submit_hook(uint64_t a, uint64_t b, uint64_t c, uint64_t d,
 static bool write_setflip_got(uint64_t value)
 {
     const uint64_t page = SETFLIP_GOT_ADDR & ~0x3fffull; /* 16 KiB PS5 page */
-    if (mprotect((void *)(uintptr_t)page, 0x4000, 0x3 /* PROT_READ|PROT_WRITE */) != 0)
+    if (got_mprotect((void *)(uintptr_t)page, 0x4000, 0x3 /* PROT_READ|PROT_WRITE */) != 0)
         return false;
     *(volatile uint64_t *)SETFLIP_GOT_ADDR = value;
 #if G6_MVVIEW
@@ -392,7 +416,7 @@ static bool write_setflip_got(uint64_t value)
         }
     }
 #endif
-    mprotect((void *)(uintptr_t)page, 0x4000, 0x1 /* PROT_READ: RELRO back */);
+    got_mprotect((void *)(uintptr_t)page, 0x4000, 0x1 /* PROT_READ: RELRO back */);
     return true;
 }
 
