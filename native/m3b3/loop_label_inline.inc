@@ -248,6 +248,10 @@ static volatile bool g_hk_counters = false; /* the worker asks for the counters 
 static volatile uint64_t g_hk_rounds = 0, g_hk_max_ns = 0;
 static void write_counters(const char *why);
 static void hitch_poll(void); /* hitch.inc: ps5-fg-hitches.txt, written here */
+/* the phone's menu mirror (menu_mirror.inc): its file reads and writes on /data here, not on the worker - the model's
+ * rewrite every 5 s stalled the worker now and then and made that frame's block late (real-only, no colour filter) */
+static volatile bool g_mm_hk = false; /* menu_poll hands the mirror to this thread */
+static void mm_hk_poll(void);
 static void *hk_thread(void *arg)
 {
     (void)arg;
@@ -278,6 +282,8 @@ static void *hk_thread(void *arg)
         if (__atomic_exchange_n(&g_hk_counters, false, __ATOMIC_ACQ_REL))
             write_counters("running");
         hitch_poll();
+        if (__atomic_load_n(&g_mm_hk, __ATOMIC_ACQUIRE))
+            mm_hk_poll();
         const uint64_t d = TSC_NS(now, tsc());
         if (d > g_hk_max_ns)
             g_hk_max_ns = d;

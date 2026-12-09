@@ -2227,7 +2227,12 @@ static void menu_install(void)
 static void menu_poll(void)
 {
     const bool open = g_menu_open;
-    mm_poll(open); /* the phone's command first, then the model */
+    /* the phone's command first, then the model - on the housekeeping thread when it runs (its file I/O held the worker
+     * up: a late block every ~5 s) */
+    if (g_hk_ok && !__atomic_load_n(&g_hk_failed, __ATOMIC_ACQUIRE))
+        __atomic_store_n(&g_mm_hk, true, __ATOMIC_RELEASE);
+    else
+        mm_poll(open);
     if (!g_menu_pad_logged && g_menu_install_t && TSC_NS(g_menu_install_t, tsc()) > 20000000000ull)
     {
         g_menu_pad_logged = true; /* one line after 20 s: is the game reading the pad through us? */

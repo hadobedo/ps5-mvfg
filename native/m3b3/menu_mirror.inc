@@ -272,3 +272,5 @@ static void mm_poll(bool mopen)
     if (ok)
         rename(MM_MODEL ".tmp", MM_MODEL);
 }
+/* the housekeeping thread's call (loop_label_inline.inc hk_thread), once menu_poll has handed it over */
+static void mm_hk_poll(void) { mm_poll(g_menu_open); }
