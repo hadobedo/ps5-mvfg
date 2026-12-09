@@ -7,6 +7,7 @@ SECTIONS
     .text : {
         KEEP(*(.text.entry))
         *(.text .text.*)
+        reg_entry_end = .; /* the registration hook's code ends here (build.sh: REGHOOK_ENTRY_LEN) */
         . = 0xC80;
         KEEP(*(.hook2text))
     }

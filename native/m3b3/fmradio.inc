@@ -12,7 +12,12 @@
  *  - its descriptor is checked first: it must name one of our two buffers and fit on the screen.
  *  - the pad: the buttons of all handles at every read, and whether our menu is open. While the radio's panel is open
  *    (and it still draws: it redraws ten times a second) the game gets no buttons, as with our menu. ---- */
-#define FM_BRIDGE_ADDR (GAME_BASE + 0xe7c5800ull)
+/* +0xe7c5800 is inside reg_shared when the data sits beside VI-Patch / Unlock FPS (reg_shared +0xe7c5600..+0xe7c5b68,
+ * alloc_shared to +0xe7c5de0, VI-Patch's state from +0xe7c6000): the block goes to +0xe7c5e00 there, the radio looks at
+ * both places for its magic */
+#define FM_BRIDGE_OFF_MAIN 0xe7c5800ull
+#define FM_BRIDGE_OFF_MODS 0xe7c5e00ull
+#define FM_BRIDGE_ADDR (GAME_BASE + (REG_STRUCT_ADDR == GAME_BASE + REG_DATA_VA ? FM_BRIDGE_OFF_MODS : FM_BRIDGE_OFF_MAIN))
 #define FM_BRIDGE_MAGIC 0x4742444d46365347ull /* "GS6FMDBG" */
 #define FM_LAYER_MAGIC 0x5259414c4d465347ull  /* "GSFMLAYR" */
 #define FM_DIR "/data/gta6-fm"

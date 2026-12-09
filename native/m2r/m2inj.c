@@ -33,7 +33,7 @@
 #define VA_REG_GOT 0xa3eaa28u
 #define VA_CAVE 0x8f6a000u
 #define VA_CAVE_END 0x8f6c000u
-#define VA_DATA 0xe7c6000u
+#define VA_DATA REG_DATA_VA_MAIN /* reg_shared (reg_shared.h); the one payload decides per launch (M2INJ_DATA) */
 #define VA_EBOOT_END 0xe7c8000u
 #define BUF_BYTES 33423360ULL
 /* NBUF = how many of OUR buffers we append to the game's 2 (total registered = 2 + NBUF). 4 is the
@@ -203,11 +203,29 @@ static int proc_stopped(pid_t pid) {
         return -1;
     return ((struct kinfo_proc *)buf)->ki_stat == 4;
 }
+/* Reads and writes of the game's memory go one 4 KB page at a time (fork, 2026-12-03): on a base PS5 at 13.20 a write
+ * that crossed a page boundary left the launch hook's later bytes in the module loader's place (the blob carried on
+ * past the length asked for, into the next page), so nothing is ever copied across a page boundary in one call. */
+#define PG_CHUNK(addr, left) ((size_t)(0x1000u - ((addr) & 0xfffu)) < (left) ? (size_t)(0x1000u - ((addr) & 0xfffu)) : (left))
 static int rd(pid_t pid, uintptr_t addr, void *dst, size_t n) {
     memset(dst, 0, n);
-    return mdbg_copyout(pid, (intptr_t)addr, dst, n);
+    for (size_t o = 0, c; o < n; o += c) {
+        c = PG_CHUNK(addr + o, n - o);
+        if (mdbg_copyout(pid, (intptr_t)(addr + o), (uint8_t *)dst + o, c) != 0)
+            return -1;
+    }
+    return 0;
 }
+static int wr_page(pid_t pid, uintptr_t addr, const void *src, size_t n);
 static int wr(pid_t pid, uintptr_t addr, const void *src, size_t n) {
+    for (size_t o = 0, c; o < n; o += c) {
+        c = PG_CHUNK(addr + o, n - o);
+        if (wr_page(pid, addr + o, (const uint8_t *)src + o, c) != 0)
+            return -1;
+    }
+    return 0;
+}
+static int wr_page(pid_t pid, uintptr_t addr, const void *src, size_t n) {
     uint8_t tmp[16];
     if (n <= sizeof(tmp)) {
         if (proc_copyin_paged(kernel_proc_copyin, pid, src, addr, n) == 0 && rd(pid, addr, tmp, n) == 0 &&
@@ -260,6 +278,15 @@ static uintptr_t lib_sym(pid_t pid, const char *const *libs, int nlibs, const ch
 /* the one payload (native/one) defines this: 1 = the game's code is the build these addresses are for */
 int M2INJ_VERIFY(int pid, uintptr_t base);
 #endif
+#ifdef M2INJ_DATA
+/* the one payload (native/one cave.inc, v0.7) defines this: reg_shared's runtime address for this launch's layout */
+uintptr_t M2INJ_DATA(int pid, uintptr_t base);
+#endif
+#ifdef M2INJ_CLAIM
+/* the one payload (native/one cave.inc) defines this: once the game check passed and the hook is written, mark the
+ * places of our later pieces (the module loader, the world-wait counters) as taken */
+void M2INJ_CLAIM(int pid, uintptr_t base);
+#endif
 #ifdef M2INJ_PATCH
 /* the one payload (native/one/patches.inc) defines this: apply the game patches switched on, once per new game process
  * and before anything else (the game check included); 0 = the game's code is not readable yet */
@@ -295,7 +322,12 @@ static int try_install(pid_t pid, uintptr_t *data_out) {
     /* the one payload (v0.6, cave.inc): the blob's place in the text padding, around other mods already there - its
      * usual 0x8f6a000 when free. 0 = no room left (the game check below says why and refuses). */
     const uintptr_t cave_at = M2INJ_CAVE((int)pid, base);
-    const uintptr_t cave = cave_at ? cave_at : base + VA_CAVE, data = base + VA_DATA;
+    const uintptr_t cave = cave_at ? cave_at : base + VA_CAVE;
+#ifdef M2INJ_DATA
+    const uintptr_t data = M2INJ_DATA((int)pid, base); /* this launch's data layout (cave.inc, v0.7) */
+#else
+    const uintptr_t data = base + VA_DATA;
+#endif
 #else
     const uintptr_t cave = base + VA_CAVE, data = base + VA_DATA;
 #endif
@@ -307,6 +339,22 @@ static int try_install(pid_t pid, uintptr_t *data_out) {
     *data_out = data;
     if (cur == cave)
         return 1; /* already hooked */
+    /* Another mod's hook (fork, 2026-12-03): GTAVI Unlock FPS's own frame generation (fg=1) hooks this same slot, with
+     * its code in the eboot's padding; ViceTuner v2 (its new name) puts that code at the end of one of the game's own
+     * modules (libc.prx and others) instead. Two frame generators cannot share the display, so ours takes the slot and
+     * calls the system's function (theirs is left out; m3b3c.c also undoes its SubmitFlip hook). Without this the slot
+     * looked "not linked yet" forever (eboot padding), or ours would have called into theirs (a module's tail). */
+    if (cur && !(cur >= base && cur < base + VA_EBOOT_END && !(cur >= base + 0x8f69300u && cur < base + 0x8f6c000u))) {
+        const char *const vl[] = {"libSceVideoOut.sprx"};
+        const uintptr_t real = lib_sym(pid, vl, 1, "sceVideoOutRegisterBuffers2");
+        if (real && cur != real) {
+            out("RegisterBuffers2 was already hooked by another mod (%#lx: ViceTuner's / GTAVI Unlock FPS's own frame "
+                "generation, fg=1?). Frame generation takes it over and calls the system's function - set fg=0 in "
+                "ViceTuner (/data/vicetuner/config.txt; GTAVI Unlock FPS: /data/gtavi-unlockfps/fps.txt)\n",
+                (unsigned long)cur);
+            cur = real;
+        }
+    }
     if (!cur || (cur >= base && cur < base + VA_EBOOT_END)) {
         g_why = "RegisterBuffers2 is not linked yet (normal for the first moments of a launch)";
         return 0; /* GOT not linked yet */
@@ -369,7 +417,13 @@ static int try_install(pid_t pid, uintptr_t *data_out) {
 
     s.fn_mprotect = fmp;
     s.got2 = base + REG_VA_GOT2;
+#ifdef M2INJ_HOOK2_AT
+    /* the one payload (fork): hook2 placed on its own, around other mods; 0 = left out (no room), the hook skips it */
+    const uintptr_t hook2_at = M2INJ_HOOK2_AT((int)pid, base);
+    s.hook2_addr = hook2_at;
+#else
     s.hook2_addr = cave + REG_HOOK2_OFF;
+#endif
     s.want_expand = 1;
     s.nbuf = g_nbuf();
     s.buf_bytes = BUF_BYTES;
@@ -398,10 +452,20 @@ static int try_install(pid_t pid, uintptr_t *data_out) {
 #ifdef NO_LATE_ALLOC
     s.late_done = 1; /* control build: hook2 only logs the game's requests, it allocates nothing of ours */
 #endif
+#ifdef M2INJ_HOOK2_AT
+    /* the registration hook's code (the blob up to hook2, without its padding) at cave, hook2 at its own place */
+    const unsigned entry_len = REGHOOK_ENTRY_LEN; /* reghook.ld's reg_entry_end (build.sh) */
+    if (wr(pid, data, &s, sizeof(s)) != 0 || wr(pid, cave, blob, entry_len) != 0 ||
+        (hook2_at && wr(pid, hook2_at, blob + REG_HOOK2_OFF, reghook_blob_len - REG_HOOK2_OFF) != 0)) {
+#else
     if (wr(pid, data, &s, sizeof(s)) != 0 || wr(pid, cave, blob, reghook_blob_len) != 0) {
+#endif
         g_why = "writing the hook into the game failed";
         return 0;
     }
+#ifdef M2INJ_CLAIM
+    M2INJ_CLAIM((int)pid, base);
+#endif
     if (set_got(pid, got, cave) != 0) {
         g_why = "pointing RegisterBuffers2 at the hook failed";
         return 0;

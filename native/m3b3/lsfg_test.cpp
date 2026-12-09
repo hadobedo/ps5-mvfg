@@ -230,7 +230,11 @@ static void *test_worker(void *arg)
 #include <cstring>
 
 #define GAME_BASE          0x400000ull          /* eboot image base (M0a; stable across launches) */
-#define REG_STRUCT_ADDR    (GAME_BASE + 0xe7c6000) /* m2r reghook's reg_shared (VA_DATA) */
+/* m2r reghook's reg_shared: where this launch's loader put it (alloc_shared.reg_shared_addr, set at module entry),
+ * main's place for an older loader. The payload's build.sh checks this module carries the note below. */
+static uint64_t g_reg_struct_addr = 0; /* 0 until the entry: main's place (reg_shared.h comes later in this file) */
+#define REG_STRUCT_ADDR (g_reg_struct_addr ? g_reg_struct_addr : GAME_BASE + REG_DATA_VA_MAIN)
+static const char g_reg_layout_note[] = "ps5-fg data layout: reg_shared from alloc_shared";
 #define SETFLIP_GOT_ADDR   (GAME_BASE + 0xa3eb6c0) /* sceAgcDcbSetFlip GOT (VADDR 0xa3eb6c0; runtime 0xa7eb6c0 per the payload logs) */
 #define BUF_BYTES_EXPECTED 33423360ull          /* 3840 * 2176 * 4 (M2a pitch/aligned height) */
 
@@ -1581,6 +1585,8 @@ extern "C" __attribute__((visibility("default"))) int module_start(long argc, co
     /* The threadblob calls the entry as `entry(s)` (one arg), so the shared struct
      * arrives in rdi = argc, not in rsi = argp. Read it from argc. */
     const struct alloc_shared *sh = (const struct alloc_shared *)(uintptr_t)argc;
+    if (sh && sh->reg_shared_addr)
+        g_reg_struct_addr = sh->reg_shared_addr;
 #ifdef G6_HAS_MENU
     g_menu_ash = sh; /* the stats overlay's sensor functions (menu.inc) */
 #endif
@@ -1625,6 +1631,9 @@ extern "C" __attribute__((visibility("default"))) int module_start(long argc, co
         ftrunc("/data/ps5-fg/logs/ps5-isa-all.txt"); /* the driver appends every pipeline's ISA (patch_driver_isaall.py) */
         ftrunc("/data/ps5-fg/logs/ps5-chain.txt");
         ftrunc("/data/ps5-fg/logs/ps5-worker.txt");
+        /* after the truncate, or the line is gone */
+        flog("/data/ps5-fg/logs/ps5-worker.txt", "%s: %#llx\n", g_reg_layout_note,
+             (unsigned long long)REG_STRUCT_ADDR);
         ftrunc("/data/ps5-fg/logs/ps5-timing.txt");
         /* the loop's counters and the driver's hang files: empty unless THIS run writes them
          * (run 222708 read stale ones from the run before) */

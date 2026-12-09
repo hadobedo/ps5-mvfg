@@ -43,9 +43,11 @@ static void check_clear(const struct cl_piece *p, uint32_t va, uint32_t len, con
             CHECK(!overlaps(p[k].va, p[k].len, p[q].va, p[q].len), "%s and %s do not overlap", p[k].name, p[q].name);
     }
 }
-/* VI-Patch's five pieces with their bytes (non-zero, with a zero-data tail in the Weather fix) */
+/* VI-Patch's five patch pieces (CL_KNOWN's first five; the rest are its inject-mode radio, case 8) with their bytes
+ * (non-zero, with a zero-data tail in the Weather fix) */
+#define VI_NPATCH 5u
 static void vipatch_all(void) {
-    for (size_t k = 0; k < CL_NKNOWN; k++)
+    for (size_t k = 0; k < VI_NPATCH; k++)
         fill(CL_KNOWN[k].va, CL_KNOWN[k].len, 0x90);
     fill(0x8f6a400u + 440u, 506u - 440u, 0); /* its data at the end reads zero until the game writes it */
 }
@@ -79,10 +81,10 @@ int main(void) {
     memset(area, 0, sizeof(area));
     vipatch_all();
     nk = cl_known_present(area, 0, extra, (int)CL_NKNOWN, who);
-    CHECK(nk == (int)CL_NKNOWN, "all VI-Patch pieces known (%d)", nk);
+    CHECK(nk == (int)VI_NPATCH, "all VI-Patch pieces known (%d)", nk);
     pieces(p);
     CHECK(cl_place(area, 0, extra, nk, p, 3) < 0, "all VI-Patch: all placed");
-    for (size_t k = 0; k < CL_NKNOWN; k++)
+    for (size_t k = 0; k < VI_NPATCH; k++)
         check_clear(p, CL_KNOWN[k].va, CL_KNOWN[k].len, CL_KNOWN[k].who);
 
     /* 4. the same plus the owner's community XML code patches below the cave, all on: written ranges given as extra */
@@ -122,7 +124,21 @@ int main(void) {
     CHECK(cl_place(area, 0, &one, 1, p, 3) < 0, "XML with zero data: all placed");
     check_clear(p, one.va, one.len, "the XML entry's whole line");
 
-    /* 8. the Graphics settings tab's code (gfxtab.inc, 303 bytes: the tab copy, the label lookup, the title fallback, usual place 0x8f6b9c0), placed after ours */
+    /* 8. VI-Patch's Custom radio in inject mode: its icon hook, no-song-line cave and wave-player cave are known (the
+     * mod_reserve.h rows keep them free before they are written); its retune cave 0x8f6b400 comes from mod_reserve */
+    memset(area, 0, sizeof(area));
+    for (size_t k = VI_NPATCH; k < CL_NKNOWN; k++)
+        fill(CL_KNOWN[k].va, CL_KNOWN[k].len, 0x90);
+    nk = cl_known_present(area, 0, extra, (int)CL_NKNOWN, who);
+    CHECK(nk == (int)(CL_NKNOWN - VI_NPATCH), "the radio's three caves known (%d)", nk);
+    extra[nk++] = (struct cl_range){0x8f6b400u, 1152u};
+    pieces(p);
+    CHECK(cl_place(area, 0, extra, nk, p, 3) < 0, "Custom radio: all placed");
+    for (size_t k = VI_NPATCH; k < CL_NKNOWN; k++)
+        check_clear(p, CL_KNOWN[k].va, CL_KNOWN[k].len, CL_KNOWN[k].who);
+    check_clear(p, 0x8f6b400u, 1152u, "Custom radio's retune cave");
+
+    /* 9. the Graphics settings tab's code (gfxtab.inc, 303 bytes: the tab copy, the label lookup, the title fallback, usual place 0x8f6b9c0), placed after ours */
     {
         struct cl_piece gt = {"gfxtab", 0x8f6b9c0u, 303u, 0};
         memset(area, 0, sizeof(area)); /* a fresh game: its usual place, ours at theirs */

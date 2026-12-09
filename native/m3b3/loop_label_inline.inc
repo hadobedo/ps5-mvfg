@@ -84,6 +84,10 @@ static uint32_t g_gens_auto = 1;
 static volatile bool g_hold2 = false;
 static uint64_t g_hold2_changes = 0;
 static int g_launch_mode = -1; /* the Mode row at the first poll: the launch's (our frame-rate patch or not) */
+/* the player changed the Mode row in the menu this session: from then on the row is the player's choice, and 30 -> 60
+ * takes precedence over another tool's frame-rate patch as 40 -> 120 does (GTAVI Unlock FPS fps=40 kept the game
+ * unlocked under "30 -> 60": 30-40 fps + 2 generated, 2026-12-03) */
+static bool g_mode_picked = false;
 static uint64_t g_gens_changes = 0;
 extern "C" void ps5vk_ps5_set_flags(VkDevice device, uint32_t flags); /* patch_driver_ps5flags.py */
 static uint32_t g_driver_flags = 0;
@@ -1076,6 +1080,15 @@ static bool g_step_ours = false;
 static uint64_t g_step_writes = 0, g_step_restores = 0;
 static void live_step(void)
 {
+    if (g_launch_mode < 0)
+        g_launch_mode = g_ival[IT_MODE];
+    if (!g_mode_picked && g_ival[IT_MODE] != g_launch_mode)
+    {
+        g_mode_picked = true;
+        flog("/data/ps5-fg/logs/ps5-worker.txt",
+             "live: Mode changed in the menu - the menu's mode now takes precedence over another tool's frame-rate "
+             "patch (30 -> 60 puts the stock 30 fps back)\n");
+    }
     if (sw_on("/data/ps5-fg/switches/nolivestep"))
         return;
     const int m = g_ival[IT_MODE];
@@ -1092,14 +1105,18 @@ static void live_step(void)
                  (unsigned long long)g_step_writes, g_step_ours ? " - the game had put 1/30 s back" : "", *GT_STEP);
         g_step_ours = true;
     }
-    else if (stock && g_step_ours && cur == GT_STEP_PATCHED)
+    else if (stock && (g_step_ours || g_mode_picked) && cur == GT_STEP_PATCHED)
     {
+        /* ours, or the player picked 30 -> 60 / OFF in the menu: then also over another tool's patch */
+        const bool foreign = !g_step_ours;
         *GT_STEP_RW = GT_STEP_STOCK;
         g_step_ours = false;
         g_step_restores++;
-        flog("/data/ps5-fg/logs/ps5-worker.txt",
-             "live: the game's frame step back to 1/30 s (the stock 30 fps; restore %llu, read back %08x)\n",
-             (unsigned long long)g_step_restores, *GT_STEP);
+        if (g_step_restores <= 8 || g_step_restores % 100 == 0)
+            flog("/data/ps5-fg/logs/ps5-worker.txt",
+                 "live: the game's frame step back to 1/30 s (the stock 30 fps%s; restore %llu, read back %08x)\n",
+                 foreign ? ", over another tool's frame-rate patch: the menu's 30 -> 60 / OFF" : "",
+                 (unsigned long long)g_step_restores, *GT_STEP);
     }
 }
 /* the limiter's period as it runs now: 4 vblanks while 30 -> 60 is held on a 120 Hz output (g_hold2) */
@@ -1265,11 +1282,9 @@ static void poll_live_switches(void)
     /* (review) never over another tool's frame patch: the PS Patch System's 120 Hz + 40 fps sets no switch of ours, so
      * the menu reads 30 -> 60 there with a patched step - holding it would drop that player to 30 + 1. A patched step
      * counts only when this module wrote it live (#167) or the launch had our 40 / 60 / UNLOCKED mode. */
-    if (g_launch_mode < 0)
-        g_launch_mode = g_ival[IT_MODE];
     const bool launch_patched = g_launch_mode == MODE_40_120 || g_launch_mode == MODE_60_120 || g_launch_mode == MODE_UNLOCKED;
     const bool step_known = g_game_step == GT_STEP_STOCK ||
-                            (g_game_step == GT_STEP_PATCHED && (g_step_ours || launch_patched));
+                            (g_game_step == GT_STEP_PATCHED && (g_step_ours || launch_patched || g_mode_picked));
     const bool hold = out120 && step_known && g_ival[IT_MODE] == MODE_30_60;
     if (hold)
         want = 1;

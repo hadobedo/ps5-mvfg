@@ -48,7 +48,10 @@ int m3b3c_main(void);
 
 #define TITLE_ID "PPSA38500"
 #define AUTHID_DEBUGGER UINT64_C(0x4800000000010003)
-#define VA_REG_DATA 0xe7c6000u            /* m2inj's reg_shared */
+/* v0.7: frame generation's data in one of two layouts (m2r/reg_shared.h): main's, or the .bss slice below VI-Patch's
+ * state when another code mod is installed. cave.inc decides once a game process (one_layout), before any write. */
+static int g_lay_mods = 0; /* 1 = beside other code mods */
+#define VA_REG_DATA (g_lay_mods ? REG_DATA_VA : REG_DATA_VA_MAIN)       /* m2inj's reg_shared */
 #define VA_APPLY_SLOT (0xa34c4e0u + 13u * 8u)      /* the fallback upscaler's vtable, slot 13 = apply (mvview.inc) */
 #define VA_APPLY_ORIG 0x62eae60u
 #define VA_APPLY_SLOT_PSSR (0xa34c440u + 13u * 8u) /* PSSR upscaler's vtable, slot 13 = apply (mvview.inc) */
@@ -56,9 +59,11 @@ int m3b3c_main(void);
 #define VA_STUB 0x8f6af80u                         /* fallback counting stub in the cave's gap after the reghook blob (0x8f6a000 + 3877 bytes; m2r/build.sh checks it ends before here) */
 #define VA_STUB_PSSR 0x8f6afa0u                    /* PSSR counting stub in the cave's gap */
 #define VA_STUB_END 0x8f6b000u                     /* m3b3c's threadblob starts here */
-#define VA_ALLOC_DATA 0xe7c7000u          /* m3b3c's alloc_shared */
+#define VA_ALLOC_DATA (g_lay_mods ? ALLOC_DATA_VA : ALLOC_DATA_VA_MAIN) /* m3b3c's alloc_shared */
 #define VA_EBOOT_END 0xe7c8000u
-#define VA_COUNT (VA_EBOOT_END - 8u)      /* the stub's call counter: the image's last 8 bytes, past both structs */
+#define VA_COUNT_MODS 0xe7c55f8u          /* the stubs' call counter beside other mods: between the published inputs and reg_shared */
+#define VA_COUNT_MAIN (VA_EBOOT_END - 8u) /* main's: the image's last 8 bytes, past both structs */
+#define VA_COUNT (g_lay_mods ? VA_COUNT_MODS : VA_COUNT_MAIN)
 #define LOG_PATH "/data/ps5-fg/logs/ps5-fg-loader.txt"
 #define LOG_PREV "/data/ps5-fg/logs/ps5-fg-loader-prev.txt" /* the last report, kept when a new one starts (a crash before the module
                                                    * loaded leaves its code-area lines there) */
@@ -108,9 +113,17 @@ int m3b3c_main(void);
 #define WORLD_SAMPLES 10    /* in a row: 5 s of world */
 #define WORLD_MAX_S (30 * 60)
 
-_Static_assert(VA_REG_DATA + sizeof(struct reg_shared) <= VA_COUNT, "reg_shared overlaps the stub counter");
-_Static_assert(VA_ALLOC_DATA + sizeof(struct alloc_shared) <= VA_COUNT, "alloc_shared overlaps the stub counter");
-#define STUB_LEN 21u /* lock inc [counter] (8) + movabs r11, orig (10) + jmp r11 (3) */
+/* beside other mods, the data stays in the .bss slice below VI-Patch's state (0xe7c6000..): counter, reg_shared, alloc_shared */
+_Static_assert(VA_COUNT_MODS + 8u <= REG_DATA_VA, "the stub counter overlaps reg_shared");
+_Static_assert(REG_DATA_VA + sizeof(struct reg_shared) <= ALLOC_DATA_VA, "reg_shared overlaps alloc_shared");
+_Static_assert(ALLOC_DATA_VA + sizeof(struct alloc_shared) <= 0xe7c6000u, "alloc_shared runs into VI-Patch's state");
+/* the FM radio mod's block (m3b3/fmradio.inc, 112 bytes): +0xe7c5800 is inside reg_shared here, so it goes after alloc_shared */
+_Static_assert(ALLOC_DATA_VA + sizeof(struct alloc_shared) <= 0xe7c5e00u && 0xe7c5e00u + 112u <= 0xe7c6000u,
+               "the FM radio block (+0xe7c5e00) overlaps alloc_shared or VI-Patch's state");
+/* main's layout: reg_shared, alloc_shared, then the counter in the image's last 8 bytes */
+_Static_assert(REG_DATA_VA_MAIN + sizeof(struct reg_shared) <= ALLOC_DATA_VA_MAIN, "reg_shared overlaps alloc_shared");
+_Static_assert(ALLOC_DATA_VA_MAIN + sizeof(struct alloc_shared) <= VA_COUNT_MAIN, "alloc_shared overlaps the counter");
+#define STUB_LEN 27u /* movabs r11, counter (10) + lock inc [r11] (4) + movabs r11, orig (10) + jmp r11 (3) */
 _Static_assert(VA_STUB + STUB_LEN <= VA_STUB_PSSR && VA_STUB_PSSR + STUB_LEN <= VA_STUB_END,
                "stubs do not fit the cave gap");
 
@@ -276,9 +289,16 @@ static int proc_stopped(pid_t pid) {
         return -1; /* gone */
     return ((struct kinfo_proc *)buf)->ki_stat == 4;
 }
+/* one 4 KB page per call (m2inj.c: a page-crossing write spilled on a base PS5 at 13.20) */
+#define PG_CHUNK(addr, left) ((size_t)(0x1000u - ((addr) & 0xfffu)) < (left) ? (size_t)(0x1000u - ((addr) & 0xfffu)) : (left))
 static int rd(pid_t pid, uintptr_t addr, void *dst, size_t n) {
     memset(dst, 0, n);
-    return mdbg_copyout(pid, (intptr_t)addr, dst, n);
+    for (size_t o = 0, c; o < n; o += c) {
+        c = PG_CHUNK(addr + o, n - o);
+        if (mdbg_copyout(pid, (intptr_t)(addr + o), (uint8_t *)dst + o, c) != 0)
+            return -1;
+    }
+    return 0;
 }
 static int wr(pid_t pid, uintptr_t addr, const void *src, size_t n) {
     uint8_t back[64];
@@ -387,7 +407,7 @@ static void poll_alloc_log(pid_t pid, uintptr_t base) {
     static int late_shown = 0;
     if (rd(pid, base + VA_REG_DATA, &rs, sizeof(rs)) != 0 || rs.magic != REG_MAGIC)
         return;
-    const uint64_t n = rs.h2_n > 64 ? 64 : rs.h2_n;
+    const uint64_t n = rs.h2_n > REG_H2_MAX ? REG_H2_MAX : rs.h2_n;
     for (; shown < n; shown++) {
         const struct h2_ent *x = &rs.h2[shown];
         out("  game alloc #%lu: %lu MiB (%#lx) type %d in [%#lx, %#lx) -> rc %#x phys %#lx; then largest free run "
@@ -414,25 +434,25 @@ static int install_count_stub(pid_t pid, uintptr_t stub, uintptr_t count, uintpt
         out("could not read the cave gap at %#lx: stopping\n", (unsigned long)stub);
         return -1;
     }
-    for (size_t i = 1; i < sizeof(gap); i++)
+    /* empty padding, or our own claim from the launch hook (cave.inc, libc.prx's tail) */
+    const int claimed = (g_lt_claimed & 2) && cl_is_claim(gap, sizeof(gap));
+    for (size_t i = 1; i < sizeof(gap) && !claimed; i++)
         if (gap[i] != gap[0]) {
             out("the cave gap at %#lx is not empty padding: stopping\n", (unsigned long)stub);
             return -1;
         }
-    /* lock inc qword [rip + (count - (stub + 8))]; movabs r11, orig; jmp r11.
+    /* movabs r11, count; lock inc qword [r11]; movabs r11, orig; jmp r11.
      * The game's code pages are execute-only (m0b/build.sh refuses rip-relative blob code for this reason), so
      * the stub reads no data from them: the first build's jmp [rip + 0] would have faulted at the first call
-     * (run 1 never got one - the game was closed first, item 54). The counter is in the data segment.
+     * (run 1 never got one - the game was closed first, item 54). The counter is in the data segment, by its
+     * absolute address (v0.7: the stub may sit in libc.prx, too far for a rip-relative reach on other layouts).
      * r11 is a scratch register at a call boundary (no arguments in it), so the apply function sees its
      * arguments unchanged. */
-    uint8_t code[STUB_LEN] = {0xf0, 0x48, 0xff, 0x05, 0, 0, 0, 0, 0x49, 0xbb, 0, 0, 0, 0, 0, 0, 0, 0, 0x41, 0xff, 0xe3};
-    const int64_t rel = (int64_t)count - (int64_t)(stub + 8);
-    if (rel > INT32_MAX || rel < INT32_MIN)
-        return -1;
-    const int32_t rel32 = (int32_t)rel;
-    memcpy(code + 4, &rel32, 4);
-    const uint64_t o64 = orig;
-    memcpy(code + 10, &o64, 8);
+    uint8_t code[STUB_LEN] = {0x49, 0xbb, 0, 0, 0, 0, 0, 0, 0, 0, 0xf0, 0x49, 0xff, 0x03,
+                              0x49, 0xbb, 0, 0, 0, 0, 0, 0, 0, 0, 0x41, 0xff, 0xe3};
+    const uint64_t c64 = count, o64 = orig;
+    memcpy(code + 2, &c64, 8);
+    memcpy(code + 16, &o64, 8);
     return wr(pid, stub, code, sizeof(code));
 }
 
