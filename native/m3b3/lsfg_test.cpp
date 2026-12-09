@@ -2340,14 +2340,25 @@ extern "C" __attribute__((visibility("default"))) int module_start(long argc, co
              (unsigned long long)g_tsc_hz, (unsigned long long)hz, (unsigned long long)g_period_ticks);
 #if G6_MULTIGEN
         /* 40->120: 120 Hz -> 2 generated per real at a 40 fps base, 60 Hz -> 1 at 30 (loop_label_multi.inc) */
+#ifdef LFC_HOLD_DIR
+        lfc_hold_begin(); /* LFC (ps5-vrr-unlock) stands down while the refresh is measured (lfc_hold.inc) */
+#endif
 #ifdef G6_HAS_MENU
         if (g_reg_handle >= 0)
             menu_hz_bringup(g_reg_handle); /* 120 Hz output (menu.inc), before the refresh is measured */
 #endif
         if (g_reg_handle >= 0)
+        {
+#ifdef LFC_HOLD_DIR
+            lfc_hold_wait();
+#endif
             measure_refresh(g_reg_handle);
+        }
         else
             flog("/data/ps5-fg/logs/ps5-worker.txt", "refresh: no game handle in m2inj's struct -> 1 generated per real, 30 fps\n");
+#ifdef LFC_HOLD_DIR
+        lfc_hold_end();
+#endif
 #endif
     }
     /* (b3) the frame worker: an 8 MiB stack, the pthread_attr_setstack + pthread_create pattern proven

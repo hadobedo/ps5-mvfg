@@ -304,6 +304,15 @@ holds the original bytes; a patch the PS Patch System already applied is left al
 with request 15), from the module before it measures the refresh. Tested on a PS5 Pro, 13.00, without the PS Patch
 System loaded: frame-rate unlock + 120 Hz forced gave the full 40 -> 120 (2 generated frames per real one at 119.9 Hz).
 
+**With ps5-vrr-unlock's LFC** ([vrr-on.elf](https://github.com/hadobedo/ps5-freesync-vrr-unlock)): below the screen's
+VRR range LFC pins the refresh, and a refresh measured then reads the pinned rate (~60 Hz on a 120 Hz output: one
+generated frame for the session). So the module holds `/data/ps5-fg/state/measuring` (a folder) from just before it
+measures until it is done, at the bring-up and at the re-measure after the menu turns 120 Hz output on, and waits up to
+4 s for `/data/ps5-vrr-unlock/lfc-active` (there while LFC is armed) to go; LFC stands down while the folder is there,
+with the screen's range back. The launcher writes its pid to `/data/ps5-fg/state/lfc-handshake`, so LFC knows this
+build holds the folder and no longer reads the launcher's log. The log says `refresh: LFC (ps5-vrr-unlock) stood down`.
+Code: `native/m3b3/lfc_hold.inc`; LFC's side: its `src/lfc/fghold.h`.
+
 ## Adding a firmware row
 
 To add a row for a firmware:

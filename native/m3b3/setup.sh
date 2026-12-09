@@ -142,6 +142,7 @@ if [ "$G6_FSR3" = 1 ]; then
   cp "$M3/fsr3_spv.h" "$STAGE/fsr3_spv.h"
 fi
 cp "$M3/menu.inc" "$STAGE/menu.inc"           # the in-game menu (included by the inline loop)
+cp "$M3/lfc_hold.inc" "$STAGE/lfc_hold.inc"   # the handshake with ps5-vrr-unlock's LFC (included by the inline loop)
 cp "$M3/menu_draw.h" "$STAGE/menu_draw.h"     # its look + compositing (no console code; menu_preview.py runs it on a PC)
 cp "$M3/menu_font.h" "$STAGE/menu_font.h"     # its text (gen_menu_font.py from DejaVu Sans)
 cp "$M3/menu_themes.h" "$STAGE/menu_themes.h" # its other styles (Triangle / Square in the menu)

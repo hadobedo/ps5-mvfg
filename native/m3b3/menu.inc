@@ -1258,6 +1258,13 @@ static int32_t g_hz_handle = -1;
 static uint64_t g_hz_remeasure_t = 0;
 static int g_hz_applied = 0; /* the menu value it was last applied for */
 static void measure_refresh(int32_t handle); /* loop_label_inline.inc */
+/* a re-measure in ns from now: LFC (lfc_hold.inc) is held from here until it has run */
+static void hz_remeasure_in(uint64_t ns)
+{
+    if (!g_hz_remeasure_t)
+        lfc_hold_begin();
+    g_hz_remeasure_t = tsc() + NS_TO_TSC(ns);
+}
 /* query, and configure when asked; true when the output was configured */
 static bool menu_hz_apply(int32_t handle, bool configure, const char *when)
 {
@@ -1290,7 +1297,7 @@ static void menu_hz_bringup(int32_t handle)
     if (menu_hz_apply(handle, want, "bring-up"))
     {
         usleep(1500000); /* let the output settle before the refresh is measured */
-        g_hz_remeasure_t = tsc() + NS_TO_TSC(5000000000ull); /* and once more later, in case it took longer */
+        hz_remeasure_in(5000000000ull); /* and once more later, in case it took longer */
     }
 }
 
@@ -2236,12 +2243,16 @@ static void menu_poll(void)
     {
         g_hz_applied = menu_hz_wanted() ? 1 : 0;
         if (g_hz_applied && menu_hz_apply(g_hz_handle, true, "menu"))
-            g_hz_remeasure_t = tsc() + NS_TO_TSC(2000000000ull);
+            hz_remeasure_in(2000000000ull);
         else if (!g_hz_applied)
             flog("/data/ps5-fg/logs/ps5-worker.txt", "120 Hz output: AUTO - the output stays as it is until the next launch\n");
     }
-    if (g_hz_remeasure_t && tsc() >= g_hz_remeasure_t)
+    if (g_hz_remeasure_t && tsc() >= g_hz_remeasure_t && lfc_armed(false) && !lfc_wait_over())
+        g_hz_remeasure_t = tsc() + NS_TO_TSC(200000000ull); /* LFC (lfc_hold.inc) has not stood down yet */
+    else if (g_hz_remeasure_t && tsc() >= g_hz_remeasure_t)
     {
+        if (lfc_armed(false))
+            flog("/data/ps5-fg/logs/ps5-worker.txt", "refresh: LFC (ps5-vrr-unlock) still armed - measured anyway\n");
         /* only when the output had not switched yet: a measurement taken while the game runs is noisy (2026-11-30:
          * 121.01 Hz on a 119.92 Hz screen -> a 40.34 fps limiter against a 39.97 fps cadence = recurring stutter) */
         g_hz_remeasure_t = 0;
@@ -2250,6 +2261,7 @@ static void menu_poll(void)
             measure_refresh(g_hz_handle); /* logs "refresh: ..." */
         else
             flog("/data/ps5-fg/logs/ps5-worker.txt", "refresh: already %.2f Hz - kept, not measured again\n", hz);
+        lfc_hold_end(); /* hz_remeasure_in's */
     }
     /* the presets follow the output (HDR on / off, the screen's 120 Hz found), and a preset saved; the Render
      * resolution row appears once its hook is in (the upscaler is hooked after the worker started) */
