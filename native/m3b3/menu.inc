@@ -1322,6 +1322,49 @@ static bool menu_gap_kept(uint64_t last, uint64_t now)
     const uint64_t pick = g_menu_pick_t;
     return (pick && pick <= now && TSC_NS(pick, now) < 4000000000ull) || menu_ups_state() == 1;
 }
+/* one value change of a row, as Left / Right (d) or set to a value (setv >= 0: the phone's mirror, menu_mirror.inc).
+ * Under the pad hook's lock. false: nothing changed (greyed, shown only, N/A, out of range) */
+static bool menu_pick(int id, const md_item &it, int d, int setv, uint64_t now)
+{
+    if (id < 0 || id >= IT_COUNT || it.nvals < 2 || it.greyed) /* nothing to pick now */
+        return false;
+    if (id == IT_UPSCALER && g_ival[id] == UPS_PSSR) /* PSSR kept: shown only */
+        return false;
+    const int n = it.nvals, cur = g_ival[id];
+    int next;
+    if (setv >= 0)
+    {
+        if (setv >= n || (id == IT_GEN && menu_gen_runs(setv) != setv))
+            return false;
+        if (setv == cur)
+            return true;
+        next = setv;
+    }
+    else
+    {
+        next = cur < 0 || cur >= n ? (d > 0 ? 0 : n - 1) : (cur + n + d) % n; /* from OTHER / CUSTOM: an end */
+        for (int k = 0; id == IT_GEN && k < n && menu_gen_runs(next) != next; k++) /* LSFG's N/A values: skipped */
+            next = (next + n + d) % n;
+    }
+    if (id == IT_PRESET)
+        mp_apply(next);
+    else
+        g_ival[id] = next;
+    /* one weather patch at a time (native/one/patches.inc applies only the story fix when both are on): Dynamic weather
+     * picks from every cycle with no forecast, the Story Mode Weather Fix sets the chapter's season */
+    if (id == IT_WEATHER && next == 1)
+        g_ival[IT_WSTORY] = 0;
+    else if (id == IT_WSTORY && next == 1)
+        g_ival[IT_WEATHER] = 0;
+    if (id == IT_RENDER && g_render_top_shown >= 0) /* the size picked, from the row as it was shown */
+        g_render_size = g_render_top_shown + next < 3 ? g_render_top_shown + next : 2;
+    else if (id == IT_OUTPUT)
+        g_out_pick = next == OUT_4K ? OUT_4K : OUT_1440;
+    g_menu_values++;
+    g_menu_pick_t = now; /* the menu stays open through the gap this pick may cause (menu_gap_kept) */
+    menu_refresh();
+    return true;
+}
 static void menu_input(uint32_t b, uint64_t now)
 {
     /* a press: down now while the button was up. The game reads the pad once a game frame, and in the city it delivers
@@ -1455,31 +1498,8 @@ static void menu_input(uint32_t b, uint64_t now)
         return;
     }
     const int d = (pressed & (MB_RIGHT | MB_CROSS)) ? 1 : (pressed & MB_LEFT) ? -1 : 0;
-    if (!d || id < 0 || id >= IT_COUNT || items[s].nvals < 2 || items[s].greyed) /* nothing to pick now */
-        return;
-    if (id == IT_UPSCALER && g_ival[id] == UPS_PSSR) /* PSSR kept: shown only */
-        return;
-    const int n = items[s].nvals, cur = g_ival[id];
-    int next = cur < 0 || cur >= n ? (d > 0 ? 0 : n - 1) : (cur + n + d) % n; /* from OTHER / CUSTOM: an end */
-    for (int k = 0; id == IT_GEN && k < n && menu_gen_runs(next) != next; k++) /* LSFG's N/A values: skipped */
-        next = (next + n + d) % n;
-    if (id == IT_PRESET)
-        mp_apply(next);
-    else
-        g_ival[id] = next;
-    /* one weather patch at a time (native/one/patches.inc applies only the story fix when both are on): Dynamic weather
-     * picks from every cycle with no forecast, the Story Mode Weather Fix sets the chapter's season */
-    if (id == IT_WEATHER && next == 1)
-        g_ival[IT_WSTORY] = 0;
-    else if (id == IT_WSTORY && next == 1)
-        g_ival[IT_WEATHER] = 0;
-    if (id == IT_RENDER && g_render_top_shown >= 0) /* the size picked, from the row as it was shown */
-        g_render_size = g_render_top_shown + next < 3 ? g_render_top_shown + next : 2;
-    else if (id == IT_OUTPUT)
-        g_out_pick = next == OUT_4K ? OUT_4K : OUT_1440;
-    g_menu_values++;
-    g_menu_pick_t = now; /* the menu stays open through the gap this pick may cause (menu_gap_kept) */
-    menu_refresh();
+    if (d)
+        menu_pick(id, items[s], d, -1, now);
 }
 /* this handle's buttons in, all handles' buttons out (those read in the last 0.1 s) */
 static uint32_t menu_pad_merge(int32_t handle, uint32_t b, uint64_t now)
@@ -2203,9 +2223,11 @@ static void menu_install(void)
 }
 
 /* the worker (poll_live_switches, twice a second): write changed values to the switches; log opening / closing */
+#include "menu_mirror.inc" /* the phone mirrors this menu (/data/ps5-fg/menu/model.txt, cmd) */
 static void menu_poll(void)
 {
     const bool open = g_menu_open;
+    mm_poll(open); /* the phone's command first, then the model */
     if (!g_menu_pad_logged && g_menu_install_t && TSC_NS(g_menu_install_t, tsc()) > 20000000000ull)
     {
         g_menu_pad_logged = true; /* one line after 20 s: is the game reading the pad through us? */

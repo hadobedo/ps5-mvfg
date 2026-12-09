@@ -146,6 +146,7 @@ cp "$M3/lfc_hold.inc" "$STAGE/lfc_hold.inc"   # the handshake with ps5-vrr-unloc
 cp "$M3/menu_draw.h" "$STAGE/menu_draw.h"     # its look + compositing (no console code; menu_preview.py runs it on a PC)
 cp "$M3/menu_font.h" "$STAGE/menu_font.h"     # its text (gen_menu_font.py from DejaVu Sans)
 cp "$M3/menu_themes.h" "$STAGE/menu_themes.h" # its other styles (Triangle / Square in the menu)
+cp "$M3/menu_mirror.inc" "$STAGE/menu_mirror.inc" # the phone mirrors the menu (included by menu.inc)
 cp "$M3/fmradio.inc" "$STAGE/fmradio.inc"     # the FM radio mod's overlay and pad (included by menu.inc)
 # mvfg_spv.h must be compiled from the mvfg.comp in the tree (2b0249f changed the shader without regenerating it, so
 # its builds kept running the older resolve): refuse a stale header instead of building with it
